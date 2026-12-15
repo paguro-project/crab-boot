@@ -1,0 +1,7 @@
+--target=aarch64-none-elf
+-xc
+-std=gnu11
+-ffreestanding
+-nostdinc
+-mgeneral-regs-only
+-Isrc

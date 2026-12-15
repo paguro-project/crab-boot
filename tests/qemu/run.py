@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""
+Run crab-boot under QEMU (virt, EL2, MMU off) with a synthetic iBoot handoff:
+a boot_args structure, a small fake ADT and a framebuffer in RAM. After a
+few seconds the framebuffer is dumped through the QEMU monitor and saved as
+a PNG so the console output can be inspected.
+
+This validates relocation, the console, printf, the ADT walker and the
+exception path. It says nothing about the real M1 hardware.
+
+Usage: tests/qemu/run.py [--scenario ok|fault] [--out build/qemu-ok.png]
+"""
+
+import argparse
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+RAM_BASE = 0x40000000
+RAM_SIZE = 1 << 30
+BOOT_ARGS_PA = 0x40110000  # QEMU puts its own DTB at 0x40000000-0x40100000
+ADT_PA = 0x40120000
+STUB_PA = 0x40180000
+IMAGE_PA = 0x40200800  # 2 KiB aligned but not page aligned, on purpose
+FB_PA = 0x48000000
+FB_W, FB_H = 2560, 1600
+FB_STRIDE = FB_W * 4
+VIRT_BASE = 0xFFFFFE0007000000
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+# ---------------------------------------------------------------- ADT -----
+
+def adt_prop(name, value):
+    if isinstance(value, str):
+        value = value.encode() + b"\0"
+    nb = name.encode()
+    assert len(nb) < 32
+    data = nb.ljust(32, b"\0") + struct.pack("<I", len(value)) + value
+    return data + b"\0" * (-len(data) % 4)
+
+
+def adt_node(props, children=()):
+    out = struct.pack("<II", len(props), len(children))
+    out += b"".join(adt_prop(k, v) for k, v in props)
+    out += b"".join(children)
+    return out
+
+
+def fake_adt():
+    cpus = adt_node([("name", "cpus")], [
+        adt_node([("name", f"cpu{i}"), ("reg", struct.pack("<I", i))])
+        for i in range(2)
+    ])
+    chosen = adt_node([("name", "chosen"),
+                       ("firmware-version", "qemu-fake-iboot")])
+    arm_io = adt_node([("name", "arm-io"),
+                       ("compatible", "arm-io,t8103")])
+    return adt_node([
+        ("name", "device-tree"),
+        ("compatible", b"J313AP\0AppleARM\0"),
+        ("model", "MacBookAir10,1"),
+        ("target-type", "J313"),
+        ("#address-cells", struct.pack("<I", 2)),
+    ], [chosen, cpus, arm_io])
+
+
+# ---------------------------------------------------------- boot_args -----
+
+def boot_args(adt_kva, adt_len):
+    video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, 32 | (1 << 16))
+    ba = struct.pack("<HH4x", 2, 2)
+    ba += struct.pack("<4Q", VIRT_BASE, RAM_BASE, RAM_SIZE, IMAGE_PA + 0x40000)
+    ba += video
+    ba += struct.pack("<I4x", 0)
+    ba += struct.pack("<QI", adt_kva, adt_len)
+    assert len(ba) == 108
+    ba += b"debug=0x0 -v crab-boot-qemu\0".ljust(608, b"\0")
+    return ba
+
+
+# ---------------------------------------------------------------- PNG -----
+
+def write_png(path, raw, w, h, stride, scale_down=2):
+    ow, oh = w // scale_down, h // scale_down
+    rows = []
+    for y in range(oh):
+        line = bytearray(b"\0")
+        base = y * scale_down * stride
+        for x in range(ow):
+            (px,) = struct.unpack_from("<I", raw, base + x * scale_down * 4)
+            # Treat as x2r10g10b10 (all-ones white works for either format).
+            r = (px >> 20) & 0x3FF
+            g = (px >> 10) & 0x3FF
+            b = px & 0x3FF
+            line += bytes((r >> 2, g >> 2, b >> 2))
+        rows.append(bytes(line))
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", ow, oh, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+    png += chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+# ---------------------------------------------------------------- run -----
+
+def build_stub(tmp):
+    llvm = subprocess.run(["brew", "--prefix", "llvm"], capture_output=True,
+                          text=True).stdout.strip()
+    clang = os.path.join(llvm, "bin", "clang") if llvm else "clang"
+    objcopy = os.path.join(llvm, "bin", "llvm-objcopy") if llvm else "llvm-objcopy"
+    obj = os.path.join(tmp, "stub.o")
+    elf = os.path.join(tmp, "stub.elf")
+    out = os.path.join(tmp, "stub.bin")
+    subprocess.run([clang, "--target=aarch64-none-elf", "-c",
+                    f"-DBOOT_ARGS_PA={BOOT_ARGS_PA:#x}", f"-DIMAGE_PA={IMAGE_PA:#x}",
+                    os.path.join(ROOT, "tests", "qemu", "stub.S"), "-o", obj],
+                   check=True)
+    subprocess.run(["ld.lld", "--image-base=0", "-Ttext=0", "-e", "_stub", obj, "-o", elf], check=True)
+    subprocess.run([objcopy, "-O", "binary", elf, out], check=True)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scenario", choices=("ok", "fault"), default="ok")
+    ap.add_argument("--out")
+    ap.add_argument("--wait", type=float, default=4.0)
+    args = ap.parse_args()
+    out_png = args.out or os.path.join(ROOT, "build", f"qemu-{args.scenario}.png")
+
+    image = os.path.join(ROOT, "build", "crab-boot.bin")
+    if not os.path.exists(image):
+        sys.exit("build/crab-boot.bin not found: run make first")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stub = build_stub(tmp)
+        adt = fake_adt()
+        adt_kva = ADT_PA - RAM_BASE + VIRT_BASE
+        if args.scenario == "fault":
+            # Point the ADT at an unmapped address to exercise the vectors.
+            adt_kva = 0x7_0000_0000 - RAM_BASE + VIRT_BASE
+        ba_path = os.path.join(tmp, "ba.bin")
+        with open(ba_path, "wb") as f:
+            f.write(boot_args(adt_kva, len(adt)))
+        adt_path = os.path.join(tmp, "adt.bin")
+        with open(adt_path, "wb") as f:
+            f.write(adt)
+        fb_path = os.path.join(tmp, "fb.raw")
+
+        cmd = [
+            "qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3",
+            "-cpu", "max", "-smp", "1", "-m", "1G",
+            "-display", "none", "-serial", "null", "-monitor", "stdio",
+            "-device", f"loader,file={image},addr={IMAGE_PA:#x},force-raw=on",
+            "-device", f"loader,file={ba_path},addr={BOOT_ARGS_PA:#x},force-raw=on",
+            "-device", f"loader,file={adt_path},addr={ADT_PA:#x},force-raw=on",
+            "-device", f"loader,file={stub},addr={STUB_PA:#x},cpu-num=0,force-raw=on",
+        ]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        time.sleep(args.wait)
+        script = (
+            "info registers\n"
+            f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{fb_path}\"\n"
+            "quit\n"
+        )
+        out, _ = p.communicate(script, timeout=60)
+        if not os.path.exists(fb_path):
+            sys.exit("QEMU did not produce the framebuffer dump:\n" + out)
+        pc = [l for l in out.splitlines() if l.strip().startswith("PC=")]
+        el = [l for l in out.splitlines() if "PSTATE=" in l]
+        print("\n".join(pc + el))
+
+        with open(fb_path, "rb") as f:
+            raw = f.read()
+        write_png(out_png, raw, FB_W, FB_H, FB_STRIDE)
+        print(f"framebuffer: {out_png}")
+
+
+if __name__ == "__main__":
+    main()
