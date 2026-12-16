@@ -103,6 +103,26 @@ foreach(spec IN LISTS CRAB_FACES)
   list(APPEND CRAB_FACE_SOURCES ${face_c})
 endforeach()
 
+# Size test for the boot object: appends N MiB of a known pattern that is
+# verified at boot (0 = off). See tools/mkpayload.py.
+set(CRAB_TEST_PAYLOAD_MB 0 CACHE STRING "Test payload size in MiB (0 = none)")
+set(CRAB_TEST_SOURCES)
+if(CRAB_TEST_PAYLOAD_MB GREATER 0)
+  set(CRAB_TEST_PAYLOAD_BIN ${CMAKE_BINARY_DIR}/generated/payload-${CRAB_TEST_PAYLOAD_MB}m.bin)
+  add_custom_command(
+    OUTPUT ${CRAB_TEST_PAYLOAD_BIN}
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/mkpayload.py
+            --mb ${CRAB_TEST_PAYLOAD_MB} ${CRAB_TEST_PAYLOAD_BIN}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/mkpayload.py
+    COMMENT "Generating a ${CRAB_TEST_PAYLOAD_MB} MiB test payload"
+    VERBATIM
+  )
+  list(APPEND CRAB_TEST_SOURCES src/payload_test.S)
+  set_source_files_properties(src/payload_test.S PROPERTIES
+    COMPILE_DEFINITIONS "CRAB_TEST_PAYLOAD_FILE=\"${CRAB_TEST_PAYLOAD_BIN}\""
+    OBJECT_DEPENDS ${CRAB_TEST_PAYLOAD_BIN})
+endif()
+
 add_executable(crab-boot
   src/start.S
   src/adt.c
@@ -116,6 +136,7 @@ add_executable(crab-boot
   src/wdt.c
   ${CRAB_LOGO_C}
   ${CRAB_FACE_SOURCES}
+  ${CRAB_TEST_SOURCES}
 )
 
 set_target_properties(crab-boot PROPERTIES
@@ -130,6 +151,7 @@ target_include_directories(crab-boot PRIVATE src)
 target_compile_definitions(crab-boot PRIVATE
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERSION="${CRAB_VERSION}">
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERBOSE=$<BOOL:${CRAB_VERBOSE}>>
+  $<$<COMPILE_LANGUAGE:C>:CRAB_TEST_PAYLOAD_MB=${CRAB_TEST_PAYLOAD_MB}>
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 

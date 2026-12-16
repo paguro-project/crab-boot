@@ -199,6 +199,51 @@ static void dump_adt(const struct boot_args *ba)
 	printf("\n");
 }
 
+#ifndef CRAB_TEST_PAYLOAD_MB
+#define CRAB_TEST_PAYLOAD_MB 0
+#endif
+
+#if CRAB_TEST_PAYLOAD_MB > 0
+/*
+ * Size test (CRAB_TEST_PAYLOAD_MB): the image ends with N MiB of a known
+ * pattern (tools/mkpayload.py). Only the start symbol is referenced: the
+ * end is beyond the reach of -mcmodel=tiny addressing.
+ */
+extern const u32 payload_test_start[];
+
+struct payload_result {
+	u64 start, end;     /* physical range of the payload */
+	u64 bad_offset;     /* first mismatch, valid if !ok */
+	u32 got, want;
+	bool ok;
+};
+
+static void payload_test(struct payload_result *r, bool show_progress)
+{
+	const volatile u32 *p = payload_test_start;
+	u64 words = (u64)CRAB_TEST_PAYLOAD_MB << 18;
+
+	r->start = (u64)(uintptr_t)p;
+	r->end = r->start + words * 4;
+	r->ok = true;
+	for (u64 i = 0; i < words; i++) {
+		u32 want = (u32)(i * 0x9E3779B1ull + 0x5A5A5A5Au);
+		u32 got = p[i];
+		if (got != want) {
+			r->ok = false;
+			r->bad_offset = i * 4;
+			r->got = got;
+			r->want = want;
+			return;
+		}
+		if (show_progress && !(i & ((4ull << 18) - 1)))
+			ui_status(85 + (u32)(i * 15 / words),
+				  "Payload test: checking %llu of %u MiB",
+				  i >> 18, CRAB_TEST_PAYLOAD_MB);
+	}
+}
+#endif
+
 static void verbose_boot(const struct boot_args *ba, u64 load_base,
 			 const struct wdt_state *wdt)
 {
@@ -214,6 +259,17 @@ static void verbose_boot(const struct boot_args *ba, u64 load_base,
 	dump_boot_args(ba);
 	printf("\n");
 	dump_adt(ba);
+#if CRAB_TEST_PAYLOAD_MB > 0
+	struct payload_result r;
+	printf("\npayload test: %u MiB ... ", CRAB_TEST_PAYLOAD_MB);
+	payload_test(&r, false);
+	if (r.ok)
+		printf("OK, PA 0x%llx-0x%llx, top_of_kernel_data 0x%llx\n",
+		       r.start, r.end, ba->top_of_kernel_data);
+	else
+		printf("FAILED at offset 0x%llx: got 0x%08x, want 0x%08x\n",
+		       r.bad_offset, r.got, r.want);
+#endif
 	printf("\nM0 done. Hold the power button to shut down.\n");
 }
 
@@ -236,6 +292,21 @@ static void graphical_boot(const struct boot_args *ba)
 		  model ? (const char *)model->value : "?", root->nchildren);
 
 	ui_status(80, "Memory: %llu MiB", ba->mem_size >> 20);
+
+#if CRAB_TEST_PAYLOAD_MB > 0
+	struct payload_result r;
+	payload_test(&r, true);
+	if (!r.ok) {
+		ui_fail("Payload test FAILED at offset 0x%llx of %u MiB",
+			r.bad_offset, CRAB_TEST_PAYLOAD_MB);
+		ui_footer("got 0x%08x, want 0x%08x", r.got, r.want);
+		return;
+	}
+	ui_status(100, "Payload test OK: %u MiB loaded", CRAB_TEST_PAYLOAD_MB);
+	ui_footer("Image 0x%llx-0x%llx, top_of_kernel_data 0x%llx",
+		  g_load_base, r.end, ba->top_of_kernel_data);
+	return;
+#endif
 
 	ui_status(100, "Ready. Nothing to boot yet (M0)");
 	ui_footer("Hold the power button to shut down. Add -v to boot-args for details.");

@@ -6,24 +6,19 @@ The end goal is to take over from iBoot, prepare the hardware and the device tre
 
 ## Status
 
-| Milestone | Description                                                                                           | Status                                   |
-| --------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| Milestone | Description                                                                                           | Status                                        |
+| --------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | **M0**    | Text console on the iBoot framebuffer, dump of `boot_args`, CPU state and ADT root, exception vectors | **Works on the M1** (MacBook Air, macOS 27.3) |
-| M1        | Full ADT dump (tree, `/chosen`, `/cpus`, memory map)                                                  | —                                        |
-| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | —                                        |
-| M3        | SMP (spin-table) and Apple core initialization                                                        | —                                        |
-| M4        | PCIe/Wi-Fi, USB-C                                                                                     | —                                        |
-| M5        | Stage 2 loaded from storage                                                                           | —                                        |
-| M6        | Memory carve-out and loading the hosted XNU                                                           | —                                        |
+| M1        | Full ADT dump (tree, `/chosen`, `/cpus`, memory map)                                                  | —                                             |
+| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | —                                             |
+| M3        | SMP (spin-table) and Apple core initialization                                                        | —                                             |
+| M4        | PCIe/Wi-Fi, USB-C                                                                                     | —                                             |
+| M5        | Stage 2 loaded from storage                                                                           | —                                             |
+| M6        | Memory carve-out and loading the hosted XNU                                                           | —                                             |
 
-## Clean-room rule
+## Sources
 
-Sources:
-
-- mainline Linux: device trees in `arch/arm64/boot/dts/apple/`, drivers, `Documentation/arch/arm64/booting.rst`;
-- Apple's open-source code (XNU, APSL): `pexpert/pexpert/arm64/boot.h`, `pexpert/pexpert/device_tree.h`, `pexpert/gen/device_tree.c`, `osfmk/arm64/start.s`;
-- the ARM Architecture Reference Manual;
-- direct observation of the hardware.
+Any source with a compatible license may be used, with attribution: for example mainline Linux (device trees in `arch/arm64/boot/dts/apple/`, drivers, `Documentation/arch/arm64/booting.rst`), Apple's open-source code (XNU, APSL), the ARM Architecture Reference Manual, public specifications (NVMe, xHCI, USB, HID, FAT) and direct observation of the hardware.
 
 Any hardware fact used in the code must cite its source in a comment.
 

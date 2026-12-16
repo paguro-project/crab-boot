@@ -70,6 +70,15 @@ SECTIONS
 		. = ALIGN(16384);
 	}
 
+	/*
+	 * Optional test payload (CRAB_TEST_PAYLOAD_MB), after everything else
+	 * so code and data stay within the +-1 MiB reach of -mcmodel=tiny.
+	 * Its size is a multiple of 1 MiB, so the image stays 16 KiB aligned.
+	 */
+	.payload : ALIGN(16384) {
+		KEEP(*(.payload))
+	}
+
 	_end = .;
 
 	/DISCARD/ : {
