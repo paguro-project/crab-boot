@@ -78,3 +78,24 @@ int strcmp(const char *a, const char *b)
 	}
 	return (u8)*a - (u8)*b;
 }
+
+void *memchr(const void *s, int c, size_t n)
+{
+	const u8 *p = s;
+
+	for (; n--; p++)
+		if (*p == (u8)c)
+			return (void *)p;
+	return NULL;
+}
+
+char *strrchr(const char *s, int c)
+{
+	const char *last = NULL;
+
+	do {
+		if (*s == (char)c)
+			last = s;
+	} while (*s++);
+	return (char *)last;
+}

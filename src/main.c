@@ -11,6 +11,7 @@
 #include "boot_args.h"
 #include "console.h"
 #include "fb.h"
+#include "linux.h"
 #include "printf.h"
 #include "sysreg.h"
 #include "ui.h"
@@ -28,6 +29,10 @@
 #define CMDLINE_SCAN_MAX 256
 
 #define COLOR_PANIC_BG 0x5a1016
+
+#ifndef CRAB_LINUX_CMDLINE
+#define CRAB_LINUX_CMDLINE ""
+#endif
 
 extern char _start[], __stack_top[];
 
@@ -244,6 +249,19 @@ static void payload_test(struct payload_result *r, bool show_progress)
 }
 #endif
 
+static void print_layout(const struct linux_layout *l)
+{
+	printf("linux: RAM      0x%llx-0x%llx\n", l->ram_base, l->ram_end);
+	printf("       reserved 0x%llx-0x%llx\n", l->rsv_base,
+	       l->rsv_base + l->rsv_size);
+	printf("       kernel   0x%llx (%llu KiB)\n", l->kernel,
+	       l->kernel_size >> 10);
+	printf("       dtb      0x%llx\n", l->dtb);
+	printf("       initrd   0x%llx (%llu KiB)\n", l->initrd,
+	       l->initrd_size >> 10);
+	printf("       cmdline  \"%s\"\n", CRAB_LINUX_CMDLINE);
+}
+
 static void verbose_boot(const struct boot_args *ba, u64 load_base,
 			 const struct wdt_state *wdt)
 {
@@ -270,6 +288,18 @@ static void verbose_boot(const struct boot_args *ba, u64 load_base,
 		printf("FAILED at offset 0x%llx: got 0x%08x, want 0x%08x\n",
 		       r.bad_offset, r.got, r.want);
 #endif
+	if (linux_present()) {
+		struct linux_layout l;
+		const char *err;
+		printf("\nloading stage 1 Linux...\n");
+		if (!linux_prepare(ba, CRAB_LINUX_CMDLINE, &l, &err)) {
+			printf("linux: FAILED: %s\n", err);
+			return;
+		}
+		print_layout(&l);
+		printf("starting Linux\n");
+		linux_start(&l);
+	}
 	printf("\nM0 done. Hold the power button to shut down.\n");
 }
 
@@ -307,6 +337,20 @@ static void graphical_boot(const struct boot_args *ba)
 		  g_load_base, r.end, ba->top_of_kernel_data);
 	return;
 #endif
+
+	if (linux_present()) {
+		struct linux_layout l;
+		const char *err;
+		ui_status(90, "Loading Linux");
+		if (!linux_prepare(ba, CRAB_LINUX_CMDLINE, &l, &err)) {
+			ui_fail("Linux: %s", err);
+			return;
+		}
+		ui_status(100, "Starting Linux");
+		ui_footer("kernel 0x%llx, dtb 0x%llx, initrd 0x%llx", l.kernel,
+			  l.dtb, l.initrd);
+		linux_start(&l);
+	}
 
 	ui_status(100, "Ready. Nothing to boot yet (M0)");
 	ui_footer("Hold the power button to shut down. Add -v to boot-args for details.");

@@ -81,11 +81,14 @@ def fake_adt():
 
 # ---------------------------------------------------------- boot_args -----
 
-def boot_args(adt_kva, adt_len, cmdline):
+def boot_args(adt_kva, adt_len, cmdline, image_size):
     # depth 30 = x2r10g10b10 in 32-bit words, as on Apple Silicon panels
     video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, 30)
     ba = struct.pack("<HH4x", 2, 2)
-    ba += struct.pack("<4Q", VIRT_BASE, RAM_BASE, RAM_SIZE, IMAGE_PA + 0x40000)
+    # Like iBoot: top_of_kernel_data is above the image (on the M1 it also
+    # covers the ADT and boot_args, placed right after it).
+    top = (IMAGE_PA + image_size + 0x10000 + 0x3FFF) & ~0x3FFF
+    ba += struct.pack("<4Q", VIRT_BASE, RAM_BASE, RAM_SIZE, top)
     ba += video
     ba += struct.pack("<I4x", 0)
     ba += struct.pack("<QI", adt_kva, adt_len)
@@ -166,7 +169,7 @@ def main():
             cmdline = "debug=0x0 crab-boot-qemu"
             if args.scenario == "verbose":
                 cmdline = "debug=0x0 -v crab-boot-qemu"
-            f.write(boot_args(adt_kva, len(adt), cmdline))
+            f.write(boot_args(adt_kva, len(adt), cmdline, os.path.getsize(image)))
         adt_path = os.path.join(tmp, "adt.bin")
         with open(adt_path, "wb") as f:
             f.write(adt)

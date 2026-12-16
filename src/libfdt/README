@@ -1,0 +1,4 @@
+libfdt from dtc v1.8.1 (https://git.kernel.org/pub/scm/utils/dtc/dtc.git),
+licensed GPL-2.0-or-later OR BSD-2-Clause (see the SPDX headers). Only the
+files crab-boot needs are copied, unmodified, except libfdt_env.h, which is
+rewritten for crab-boot's freestanding environment (no libc).
