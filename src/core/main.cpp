@@ -586,6 +586,20 @@ static void usbVerboseSession(const struct bootArgs *ba)
 	}
 }
 
+/* Pages are photographed on real hardware, so each one stays on screen for
+ * a while before the next overwrites it. */
+constexpr u32 verbosePagePauseS = 6;
+
+static void verbosePage(u32 page, u32 pages)
+{
+	printf("\n--- page %u/%u: photograph now, next in %u s ---\n", page,
+	       pages, verbosePagePauseS);
+	u64 freq = readSysreg(Sysreg::cntfrqEl0);
+	u64 until = readSysreg(Sysreg::cntpctEl0) + freq * verbosePagePauseS;
+	while (readSysreg(Sysreg::cntpctEl0) < until)
+		;
+}
+
 static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 			 const struct wdtState *wdt)
 {
@@ -596,13 +610,20 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 	printf("============================\n\n");
 	dumpCpuState(loadBase);
 	printf("\n");
+	verbosePage(1, 5);
 	wdtPrint(wdt);
 	printf("\n");
 	dumpBootArgs(ba);
 	printf("\n");
+	verbosePage(2, 5);
 	dumpAdt(ba);
-	inputVerboseSession(ba);
+	verbosePage(3, 5);
+	/* USB before input: the SPI HID bring-up can fault on real hardware
+	 * and would otherwise hide the xHCI section. */
 	usbVerboseSession(ba);
+	verbosePage(4, 5);
+	inputVerboseSession(ba);
+	verbosePage(5, 5);
 #if crabTestPayloadMb > 0
 	struct payloadResult r;
 	printf("\npayload test: %u MiB ... ", crabTestPayloadMb);

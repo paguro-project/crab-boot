@@ -161,6 +161,10 @@ def main():
                     default="ok")
     ap.add_argument("--out")
     ap.add_argument("--wait", type=float, default=4.0)
+    ap.add_argument("--shots", default="",
+                    help="comma-separated seconds from QEMU start for "
+                         "framebuffer captures; default is a single capture "
+                         "after --wait")
     args = ap.parse_args()
     out_png = args.out or os.path.join(ROOT, "build", f"qemu-{args.scenario}.png")
 
@@ -187,7 +191,6 @@ def main():
         adt_path = os.path.join(tmp, "adt.bin")
         with open(adt_path, "wb") as f:
             f.write(adt)
-        fb_path = os.path.join(tmp, "fb.raw")
 
         cmd = [
             # highmem-ecam/mmio move the PCIe windows out of the low map in
@@ -212,23 +215,37 @@ def main():
                     "-device", "qemu-xhci", "-device", "usb-storage,drive=usbhd"]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
-        time.sleep(args.wait)
-        script = (
-            "info registers\n"
-            f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{fb_path}\"\n"
-            "quit\n"
-        )
-        out, _ = p.communicate(script, timeout=60)
-        if not os.path.exists(fb_path):
-            sys.exit("QEMU did not produce the framebuffer dump:\n" + out)
+        shots = ([float(s) for s in args.shots.split(",") if s.strip()]
+                 if args.shots else [args.wait])
+        t0 = time.monotonic()
+        for i, t in enumerate(shots):
+            delay = t0 + t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            raw_path = os.path.join(tmp, f"fb-{i}.raw")
+            p.stdin.write(
+                f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw_path}\"\n")
+            p.stdin.flush()
+        p.stdin.write("info registers\nquit\n")
+        p.stdin.flush()
+        out, _ = p.communicate(timeout=60)
         pc = [l for l in out.splitlines() if l.strip().startswith("PC=")]
         el = [l for l in out.splitlines() if "PSTATE=" in l]
         print("\n".join(pc + el))
 
-        with open(fb_path, "rb") as f:
-            raw = f.read()
-        write_png(out_png, raw, FB_W, FB_H, FB_STRIDE)
-        print(f"framebuffer: {out_png}")
+        stem, ext = os.path.splitext(out_png)
+        saved = 0
+        for i in range(len(shots)):
+            raw_path = os.path.join(tmp, f"fb-{i}.raw")
+            if not os.path.exists(raw_path):
+                continue
+            png = out_png if len(shots) == 1 else f"{stem}-s{i}{ext}"
+            with open(raw_path, "rb") as f:
+                write_png(png, f.read(), FB_W, FB_H, FB_STRIDE)
+            print(f"framebuffer: {png}")
+            saved += 1
+        if not saved:
+            sys.exit("QEMU did not produce the framebuffer dump:\n" + out)
 
 
 if __name__ == "__main__":

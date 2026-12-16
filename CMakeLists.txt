@@ -251,10 +251,16 @@ add_custom_command(TARGET crab-boot POST_BUILD
 # Emulated smoke test (QEMU virt, EL2, synthetic boot_args/ADT/framebuffer).
 # Screenshots land in <build>/qemu-*.png.
 foreach(scenario ok verbose fault usb)
+  set(_qemu_extra "")
+  if(scenario STREQUAL "verbose" OR scenario STREQUAL "usb")
+    # The verbose build pauses 6 s per page; capture each page.
+    set(_qemu_extra --shots 4,10,16,22,28,32)
+  endif()
   list(APPEND _qemu_cmds
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu/run.py
             --image ${CRAB_BIN} --scenario ${scenario}
-            --out ${CMAKE_BINARY_DIR}/qemu-${scenario}.png)
+            --out ${CMAKE_BINARY_DIR}/qemu-${scenario}.png
+            ${_qemu_extra})
 endforeach()
 add_custom_target(qemu-test ${_qemu_cmds}
   DEPENDS crab-boot
