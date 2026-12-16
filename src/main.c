@@ -1,19 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * crab-boot M0: bring up a text console on the iBoot framebuffer and dump
- * what iBoot handed over (boot_args, CPU state, top of the ADT).
+ * crab-boot M0: take over from iBoot, show the boot screen and check what
+ * iBoot handed over (boot_args, CPU state, top of the ADT).
+ *
+ * With "-v" in the boot arguments (or a CRAB_VERBOSE build) the boot screen
+ * is replaced by a text console with the full dump, like macOS verbose boot.
  */
 
 #include "adt.h"
 #include "boot_args.h"
 #include "console.h"
+#include "fb.h"
 #include "printf.h"
 #include "sysreg.h"
+#include "ui.h"
 #include "wdt.h"
 
 #ifndef CRAB_VERSION
 #define CRAB_VERSION "unknown"
 #endif
+
+#ifndef CRAB_VERBOSE
+#define CRAB_VERBOSE 0
+#endif
+
+/* iBoot does not tell the size of cmdline (see boot_args.h): stop here. */
+#define CMDLINE_SCAN_MAX 256
+
+#define COLOR_PANIC_BG 0x5a1016
 
 extern char _start[], __stack_top[];
 
@@ -40,6 +54,27 @@ static void dump_boot_args(const struct boot_args *ba)
 	printf("        %llux%llu stride %llu depth 0x%llx\n", ba->video.width,
 	       ba->video.height, ba->video.row_bytes, ba->video.depth);
 	printf("  cmdline \"%.*s\"\n", 160, ba->cmdline);
+}
+
+/* True if the boot arguments contain the space-separated word `arg`. */
+static bool cmdline_has(const struct boot_args *ba, const char *arg)
+{
+	const char *c = ba->cmdline;
+	u32 i = 0;
+
+	while (i < CMDLINE_SCAN_MAX && c[i]) {
+		while (i < CMDLINE_SCAN_MAX && c[i] == ' ')
+			i++;
+		u32 k = 0;
+		while (arg[k] && i + k < CMDLINE_SCAN_MAX && c[i + k] == arg[k])
+			k++;
+		if (!arg[k] && (i + k >= CMDLINE_SCAN_MAX || c[i + k] == ' ' ||
+				!c[i + k]))
+			return true;
+		while (i < CMDLINE_SCAN_MAX && c[i] && c[i] != ' ')
+			i++;
+	}
+	return false;
 }
 
 static void dump_cpu_state(u64 load_base)
@@ -69,7 +104,8 @@ static void dump_cpu_state(u64 load_base)
 
 static bool is_printable_string(const u8 *v, u32 len)
 {
-	if (!len || v[len - 1] != '\0')
+	/* A leading NUL is a number or a blob, not an empty string. */
+	if (len < 2 || !v[0] || v[len - 1] != '\0')
 		return false;
 	for (u32 i = 0; i + 1 < len; i++)
 		if (v[i] && (v[i] < 0x20 || v[i] > 0x7e))
@@ -77,11 +113,29 @@ static bool is_printable_string(const u8 *v, u32 len)
 	return true;
 }
 
+/* Serial numbers end up in photos of the screen: do not show them. */
+static bool is_private_prop(const char *name)
+{
+	static const char needle[] = "serial";
+
+	for (u32 i = 0; i + sizeof(needle) - 1 <= ADT_PROP_NAME_LEN && name[i];
+	     i++) {
+		u32 k = 0;
+		while (needle[k] && name[i + k] == needle[k])
+			k++;
+		if (!needle[k])
+			return true;
+	}
+	return false;
+}
+
 static bool print_prop(const struct adt_prop *p, void *ctx)
 {
 	(void)ctx;
 	printf("  %-24.*s %5u ", ADT_PROP_NAME_LEN, p->name, p->length);
-	if (is_printable_string(p->value, p->length)) {
+	if (is_private_prop(p->name)) {
+		printf("(hidden)\n");
+	} else if (is_printable_string(p->value, p->length)) {
 		/* Print NUL-separated string lists as "a", "b". */
 		const char *v = (const char *)p->value;
 		u32 off = 0, shown = 0;
@@ -90,6 +144,8 @@ static bool print_prop(const struct adt_prop *p, void *ctx)
 			u32 len = 0;
 			while (off + len < p->length && str[len])
 				len++;
+			if (!len)
+				break; /* NUL padding after the last string */
 			printf("%s\"%.*s\"", off ? ", " : "", (int)len, str);
 			shown += len + 4;
 			off += len + 1;
@@ -143,6 +199,48 @@ static void dump_adt(const struct boot_args *ba)
 	printf("\n");
 }
 
+static void verbose_boot(const struct boot_args *ba, u64 load_base,
+			 const struct wdt_state *wdt)
+{
+	console_init();
+	console_clear();
+
+	printf("crab-boot %s - M0 (verbose)\n", CRAB_VERSION);
+	printf("============================\n\n");
+	dump_cpu_state(load_base);
+	printf("\n");
+	wdt_print(wdt);
+	printf("\n");
+	dump_boot_args(ba);
+	printf("\n");
+	dump_adt(ba);
+	printf("\nM0 done. Hold the power button to shut down.\n");
+}
+
+static void graphical_boot(const struct boot_args *ba)
+{
+	ui_init(CRAB_VERSION);
+	ui_status(20, "Watchdogs stopped");
+
+	struct adt adt;
+	u64 pa = ba_kva_to_pa(ba, ba->device_tree);
+	if (!adt_init(&adt, (const void *)(uintptr_t)pa, ba->device_tree_size)) {
+		ui_fail("Invalid device tree from iBoot");
+		return;
+	}
+
+	const struct adt_node_hdr *root = adt_root(&adt);
+	const struct adt_prop *model = adt_get_prop(&adt, root, "model");
+	ui_status(50, "Device tree: %.*s, %u nodes at the root",
+		  model ? (int)model->length : 1,
+		  model ? (const char *)model->value : "?", root->nchildren);
+
+	ui_status(80, "Memory: %llu MiB", ba->mem_size >> 20);
+
+	ui_status(100, "Ready. Nothing to boot yet (M0)");
+	ui_footer("Hold the power button to shut down. Add -v to boot-args for details.");
+}
+
 void crab_main(const struct boot_args *ba, u64 load_base)
 {
 	g_load_base = load_base;
@@ -161,24 +259,17 @@ void crab_main(const struct boot_args *ba, u64 load_base)
 		.bpp = (u32)(ba->video.depth & 0xff),
 	};
 
-	if (!console_init(&fb)) {
-		/* No console: a long row of squares means "unsupported format". */
+	if (!fb_init(&fb)) {
+		/* No framebuffer: a long row of squares means "unsupported". */
 		for (u64 i = 5; i < 30; i++)
 			fb_mark(i, ba);
 		halt();
 	}
-	console_clear();
 
-	printf("crab-boot %s - M0\n", CRAB_VERSION);
-	printf("==================\n\n");
-	dump_cpu_state(load_base);
-	printf("\n");
-	wdt_print(&wdt);
-	printf("\n");
-	dump_boot_args(ba);
-	printf("\n");
-	dump_adt(ba);
-	printf("\nM0 done. Hold the power button to shut down.\n");
+	if (CRAB_VERBOSE || cmdline_has(ba, "-v"))
+		verbose_boot(ba, load_base, &wdt);
+	else
+		graphical_boot(ba);
 }
 
 /* Called from the exception vectors in start.S. */
@@ -209,6 +300,14 @@ void crab_exception(u64 type, struct exc_frame *f)
 		elr = read_sysreg(ELR_EL1);
 		far = read_sysreg(FAR_EL1);
 		spsr = read_sysreg(SPSR_EL1);
+	}
+
+	/* From the boot screen, switch to a full-screen text report. */
+	if (!console_ready() && fb_ready()) {
+		console_set_colors(0xffffff, COLOR_PANIC_BG);
+		console_init();
+		console_clear();
+		printf("crab-boot %s\n", CRAB_VERSION);
 	}
 
 	printf("\n*** EXCEPTION: %s ***\n",

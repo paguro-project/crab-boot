@@ -1,32 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Text console on top of the framebuffer iBoot leaves running.
+ * Full-screen text console on top of fb.c, in the monospaced face
+ * (Fira Code, see text.h).
  *
- * Pixels are written as 32-bit words. boot_args.Video.v_depth is 32
- * (x8r8g8b8) or 30 (x2r10g10b10, still one 32-bit word per pixel): XNU's
- * osfmk/console/video_console.c handles both depths the same way for text.
- * White is all ones and black all zeros in both formats, so the exact
- * pixel format does not matter for M0.
- *
- * When the last row is reached the console wraps back to the top (clearing
- * each row before reuse) instead of scrolling: with the MMU off the
- * framebuffer is Device memory and moving the whole screen is slow.
+ * The screen contents are mirrored in a character buffer. Scrolling shifts
+ * that buffer and redraws only the cells whose character changed: with the
+ * MMU off the framebuffer is Device memory, and reading it back to move
+ * pixels would be far slower than drawing glyphs again.
  */
 
 #include "console.h"
-#include "font.h"
+#include "fb.h"
+#include "text.h"
 
-#define FG 0xffffffffu
-#define BG 0x00000000u
+#define MAX_COLS 256
+#define MAX_ROWS 128
 
 static struct {
-	volatile u32 *base;
-	u32 width, height;
-	u32 stride_px;
-	u32 scale;
+	const struct face *face;
 	u32 cols, rows;
 	u32 cx, cy;
+	struct ink ink;
+	bool colors_set;
 	bool ready;
+	char cells[MAX_ROWS][MAX_COLS];
 } con;
 
 bool console_ready(void)
@@ -34,66 +31,58 @@ bool console_ready(void)
 	return con.ready;
 }
 
-static void fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color)
+void console_set_colors(u32 fg_rgb, u32 bg_rgb)
 {
-	for (u32 j = 0; j < h; j++) {
-		volatile u32 *p = con.base + (u64)(y + j) * con.stride_px + x;
-		for (u32 i = 0; i < w; i++)
-			p[i] = color;
-	}
+	ink_init(&con.ink, fg_rgb, bg_rgb);
+	con.colors_set = true;
 }
 
-static void clear_row(u32 row)
+bool console_init(void)
 {
-	u32 ch = FONT_HEIGHT * con.scale;
-
-	fill_rect(0, row * ch, con.width, ch, BG);
-}
-
-bool console_init(const struct fb_info *fb)
-{
-	if (!fb->base || (fb->bpp != 32 && fb->bpp != 30) ||
-	    fb->stride < fb->width * 4)
+	if (!fb_ready())
 		return false;
 
-	con.base = (volatile u32 *)(uintptr_t)fb->base;
-	con.width = fb->width;
-	con.height = fb->height;
-	con.stride_px = fb->stride / 4;
-	con.scale = fb->width >= 1920 ? 2 : 1;
-	con.cols = con.width / (FONT_WIDTH * con.scale);
-	con.rows = con.height / (FONT_HEIGHT * con.scale);
-	con.cx = 0;
-	con.cy = 0;
+	con.face = &face_mono;
+	if (!con.face->cell_width || !con.face->line_height)
+		return false;
+	con.cols = fb_width() / con.face->cell_width;
+	con.rows = fb_height() / con.face->line_height;
+	if (con.cols > MAX_COLS)
+		con.cols = MAX_COLS;
+	if (con.rows > MAX_ROWS)
+		con.rows = MAX_ROWS;
+	if (!con.colors_set)
+		console_set_colors(0xffffff, 0x000000);
 	con.ready = con.cols && con.rows;
 	return con.ready;
+}
+
+static void draw_cell(u32 col, u32 row)
+{
+	text_cell(con.face, col * con.face->cell_width,
+		  row * con.face->line_height, con.cells[row][col], &con.ink);
 }
 
 void console_clear(void)
 {
 	if (!con.ready)
 		return;
-	fill_rect(0, 0, con.width, con.height, BG);
+	fb_fill(0, 0, fb_width(), fb_height(), con.ink.bg);
+	for (u32 r = 0; r < con.rows; r++)
+		for (u32 c = 0; c < con.cols; c++)
+			con.cells[r][c] = ' ';
 	con.cx = 0;
 	con.cy = 0;
 }
 
-static void draw_glyph(u32 col, u32 row, u8 c)
+static void scroll(void)
 {
-	const u8 *glyph = &font_8x16[c * FONT_HEIGHT];
-	u32 s = con.scale;
-	u32 x0 = col * FONT_WIDTH * s;
-	u32 y0 = row * FONT_HEIGHT * s;
-
-	for (u32 gy = 0; gy < FONT_HEIGHT; gy++) {
-		u8 bits = glyph[gy];
-		for (u32 sy = 0; sy < s; sy++) {
-			volatile u32 *p =
-				con.base + (u64)(y0 + gy * s + sy) * con.stride_px + x0;
-			for (u32 gx = 0; gx < FONT_WIDTH; gx++) {
-				u32 color = (bits & (0x80 >> gx)) ? FG : BG;
-				for (u32 sx = 0; sx < s; sx++)
-					*p++ = color;
+	for (u32 r = 0; r < con.rows; r++) {
+		for (u32 c = 0; c < con.cols; c++) {
+			char next = r + 1 < con.rows ? con.cells[r + 1][c] : ' ';
+			if (con.cells[r][c] != next) {
+				con.cells[r][c] = next;
+				draw_cell(c, r);
 			}
 		}
 	}
@@ -102,10 +91,10 @@ static void draw_glyph(u32 col, u32 row, u8 c)
 static void newline(void)
 {
 	con.cx = 0;
-	con.cy++;
-	if (con.cy >= con.rows)
-		con.cy = 0;
-	clear_row(con.cy);
+	if (con.cy + 1 < con.rows)
+		con.cy++;
+	else
+		scroll();
 }
 
 void console_putc(char c)
@@ -127,7 +116,8 @@ void console_putc(char c)
 		return;
 	}
 
-	draw_glyph(con.cx, con.cy, (u8)c);
+	con.cells[con.cy][con.cx] = c;
+	draw_cell(con.cx, con.cy);
 	if (++con.cx >= con.cols)
 		newline();
 }

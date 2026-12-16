@@ -139,14 +139,20 @@ kmutil wraps the image unchanged in an IM4P of type `fuos` and stores it, with t
 2. Press and hold the power button until the startup options appear.
 3. Choose **Paguro**.
 
-**Expected result (M0):** the screen turns black and shows, in white text:
+**Expected result (M0):** a dark screen with the Paguro logo, `crab-boot` and its version, a yellow progress bar filled to the end and the status line `Ready. Nothing to boot yet (M0)`. If the device tree is unusable, the bar and the status line turn red.
 
-- `crab-boot <version> - M0`;
+**Verbose mode:** with `-v` in the boot arguments, the boot screen is replaced by a text dump (like macOS verbose boot):
+
+- `crab-boot <version> - M0 (verbose)`;
 - the CPU state (EL, MIDR, SCTLR, HCR, CNTFRQ) and the load address;
 - the state of the watchdogs as left by iBoot (they are then disabled);
 - the `boot_args` fields (memory, framebuffer, ADT, cmdline);
-- the properties and children of the ADT root;
+- the properties and children of the ADT root (serial numbers are hidden);
 - `M0 done. Hold the power button to shut down.`
+
+To get it, either set the boot arguments (`nvram boot-args="-v"`; not yet confirmed that iBoot passes them to a custom boot object), or build with `cmake --preset default -DCRAB_VERBOSE=ON`.
+
+An exception switches to a red screen with ESR/ELR/FAR and the registers.
 
 Before the console is up, the code draws white squares along the top of the screen as checkpoints:
 
@@ -164,7 +170,7 @@ Other outcomes:
 | What you see | Likely meaning |
 |---|---|
 | Apple logo, then a reboot, repeated until recoveryOS | iBoot panicked while loading the object (see below), or a watchdog reset the machine |
-| `*** EXCEPTION ...` | The code ran and failed at a known point: the photo shows ESR/ELR/FAR and the offset for `llvm-addr2line` |
+| Red screen, `*** EXCEPTION ...` | The code ran and failed at a known point: the photo shows ESR/ELR/FAR and the offset for `llvm-addr2line` |
 
 ### Reading iBoot panics
 

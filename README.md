@@ -59,7 +59,7 @@ See [`docs/INSTALL.md`](docs/INSTALL.md).
 
 1. iBoot jumps to offset 0 of the image at EL2, with the MMU off and `x0` = physical address of `boot_args` (XNU's format).
 2. `start.S` applies its own relocations: the image is a PIE linked at 0, and the load address is not known in advance. It then clears the BSS, sets up the stack and installs the vectors.
-3. `main.c` reads the framebuffer from `boot_args.Video`, brings up the text console (Linux's 8x16 font, scaled 2x on screens ≥ 1920 px wide) and prints the state it received.
+3. `main.c` reads the framebuffer from `boot_args.Video` and shows the boot screen (logo, progress bar, status line). With `-v` in the boot arguments it brings up the text console instead and prints the state it received. Text is anti-aliased: fonts are rasterized at build time into glyph atlases (`tools/fontgen.swift`) and blended at runtime.
 4. Exceptions print ESR/ELR/FAR/SPSR, the registers and the ELR offset inside the image. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
 
 With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`, and the console does not scroll (it wraps to the top).
@@ -71,16 +71,23 @@ CMakeLists.txt    build (targets crab-boot, qemu-test, deploy)
 cmake/            bare-metal toolchain, image checks, deploy script
 src/start.S       entry point, self-relocation, exception vectors
 src/linker.ld     layout (PIE at 0, BSS and stack inside, padded to 16 KiB)
-src/main.c        M0: dump of boot_args/CPU/ADT, exception handler
+src/main.c        M0: boot flow, verbose dump of boot_args/CPU/ADT, exception handler
+src/fb.[ch]       framebuffer primitives (x2r10g10b10 / x8r8g8b8)
+src/ui.[ch]       boot screen: logo, progress bar, status line
 src/boot_args.h   struct boot_args (XNU)
 src/adt.[ch]      Apple Device Tree reader
-src/console.[ch]  framebuffer text console
+src/console.[ch]  full-screen text console (verbose mode, exceptions)
 src/wdt.[ch]      T8103 watchdogs (disabled at entry)
 src/printf.[ch]   minimal vsnprintf
-src/font_8x16.c   VGA 8x16 font (from Linux, GPL-2.0)
+src/text.[ch]     anti-aliased text from build-time glyph atlases
 tests/qemu/       emulated test with a synthetic iBoot handoff
+tools/png2c.py    PNG to C array for the logo (Python standard library only)
+tools/fontgen.swift  font to glyph atlas (CoreText, macOS)
+assets/           boot logo and fonts (Fira Sans, Fira Code: SIL OFL 1.1)
 ```
 
 ## License
 
 GPL-2.0. See [`LICENSE`](LICENSE).
+
+The fonts in `assets/fonts/` (Fira Sans, Fira Code) are under the SIL Open Font License 1.1; their license texts are next to them. The logo in `assets/` belongs to the Paguro project.

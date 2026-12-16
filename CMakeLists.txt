@@ -39,17 +39,83 @@ if(NOT CRAB_VERSION)
     set(CRAB_VERSION 0.0.0)
 endif()
 
+option(CRAB_VERBOSE "Always show the text dump instead of the boot screen" OFF)
+
+# Boot screen background (0xRRGGBB): the logo is blended over it at build time.
+set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
+set(CRAB_LOGO ${CMAKE_CURRENT_SOURCE_DIR}/assets/paguro-logo.png CACHE FILEPATH
+    "Boot screen logo (8-bit RGB/RGBA PNG)")
+
 set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/linker.ld)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# The logo is converted to RGB888 by a standard-library-only script.
+set(CRAB_LOGO_C ${CMAKE_BINARY_DIR}/generated/logo.c)
+add_custom_command(
+  OUTPUT ${CRAB_LOGO_C}
+  COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py
+          --bg ${CRAB_UI_BG} --name logo ${CRAB_LOGO} ${CRAB_LOGO_C}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py ${CRAB_LOGO}
+  COMMENT "Converting the boot logo"
+  VERBATIM
+)
+
+# Fonts are rasterized at build time by a small CoreText tool (macOS), into
+# anti-aliased glyph atlases. Sizes are in pixels for the 2560x1600 panel.
+# Fira Sans and Fira Code are under the SIL Open Font License (assets/fonts).
+find_program(SWIFTC swiftc REQUIRED)
+set(CRAB_FONTGEN ${CMAKE_BINARY_DIR}/tools/fontgen)
+add_custom_command(
+  OUTPUT ${CRAB_FONTGEN}
+  COMMAND ${SWIFTC} -O ${CMAKE_CURRENT_SOURCE_DIR}/tools/fontgen.swift -o ${CRAB_FONTGEN}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/fontgen.swift
+  COMMENT "Building the font atlas generator"
+  VERBATIM
+)
+
+set(CRAB_FONT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts)
+set(CRAB_FACES
+  # name       font file             px  characters ("" = printable ASCII)
+  "face_title|FiraSans-Medium.ttf|72|abcdefghijklmnopqrstuvwxyz-"
+  "face_text|FiraSans-Regular.ttf|30|"
+  "face_mono|FiraCode-Regular.ttf|26|"
+)
+set(CRAB_FACE_SOURCES)
+foreach(spec IN LISTS CRAB_FACES)
+  string(REPLACE "|" ";" spec "${spec}")
+  list(GET spec 0 face_name)
+  list(GET spec 1 face_file)
+  list(GET spec 2 face_size)
+  list(GET spec 3 face_chars)
+  set(face_args --font ${CRAB_FONT_DIR}/${face_file} --size ${face_size} --name ${face_name})
+  if(face_chars)
+    list(APPEND face_args --chars ${face_chars})
+  endif()
+  set(face_c ${CMAKE_BINARY_DIR}/generated/${face_name}.c)
+  add_custom_command(
+    OUTPUT ${face_c}
+    COMMAND ${CRAB_FONTGEN} ${face_args} ${face_c}
+    DEPENDS ${CRAB_FONTGEN} ${CRAB_FONT_DIR}/${face_file}
+    COMMENT "Rasterizing ${face_file} at ${face_size} px"
+    VERBATIM
+  )
+  list(APPEND CRAB_FACE_SOURCES ${face_c})
+endforeach()
 
 add_executable(crab-boot
   src/start.S
   src/adt.c
   src/console.c
-  src/font_8x16.c
+  src/fb.c
   src/main.c
   src/printf.c
   src/string.c
+  src/text.c
+  src/ui.c
   src/wdt.c
+  ${CRAB_LOGO_C}
+  ${CRAB_FACE_SOURCES}
 )
 
 set_target_properties(crab-boot PROPERTIES
@@ -63,6 +129,7 @@ set_target_properties(crab-boot PROPERTIES
 target_include_directories(crab-boot PRIVATE src)
 target_compile_definitions(crab-boot PRIVATE
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERSION="${CRAB_VERSION}">
+  $<$<COMPILE_LANGUAGE:C>:CRAB_VERBOSE=$<BOOL:${CRAB_VERBOSE}>>
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 
@@ -111,20 +178,17 @@ add_custom_command(TARGET crab-boot POST_BUILD
 
 # Emulated smoke test (QEMU virt, EL2, synthetic boot_args/ADT/framebuffer).
 # Screenshots land in <build>/qemu-*.png.
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_FOUND)
-    foreach(scenario ok fault)
-        list(APPEND _qemu_cmds
-      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu/run.py
-              --image ${CRAB_BIN} --scenario ${scenario}
-              --out ${CMAKE_BINARY_DIR}/qemu-${scenario}.png)
-    endforeach()
-    add_custom_target(qemu-test ${_qemu_cmds}
-    DEPENDS crab-boot
-    COMMENT "Running crab-boot under QEMU"
-    VERBATIM
-  )
-endif()
+foreach(scenario ok verbose fault)
+  list(APPEND _qemu_cmds
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu/run.py
+            --image ${CRAB_BIN} --scenario ${scenario}
+            --out ${CMAKE_BINARY_DIR}/qemu-${scenario}.png)
+endforeach()
+add_custom_target(qemu-test ${_qemu_cmds}
+  DEPENDS crab-boot
+  COMMENT "Running crab-boot under QEMU"
+  VERBATIM
+)
 
 add_custom_target(deploy
   COMMAND ${CMAKE_COMMAND}

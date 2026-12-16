@@ -9,7 +9,7 @@ a PNG so the console output can be inspected.
 This validates relocation, the console, printf, the ADT walker and the
 exception path. It says nothing about the real M1 hardware.
 
-Usage: tests/qemu/run.py [--image build/crab-boot.bin] [--scenario ok|fault]
+Usage: tests/qemu/run.py [--image build/crab-boot.bin] [--scenario ok|verbose|fault]
                          [--out build/qemu-ok.png]
 (normally run through the CMake target: cmake --build --preset qemu-test)
 """
@@ -70,12 +70,18 @@ def fake_adt():
         ("model", "MacBookAir10,1"),
         ("target-type", "J313"),
         ("#address-cells", struct.pack("<I", 2)),
+        # Must be printed as "(hidden)" in the verbose dump.
+        ("serial-number", "FAKESERIAL0123"),
+        ("mlb-serial-number", "FAKEMLB456789"),
+    ] + [
+        # Enough lines to make the verbose console scroll.
+        (f"filler-{i:02d}", struct.pack("<I", i)) for i in range(40)
     ], [chosen, cpus, arm_io])
 
 
 # ---------------------------------------------------------- boot_args -----
 
-def boot_args(adt_kva, adt_len):
+def boot_args(adt_kva, adt_len, cmdline):
     # depth 30 = x2r10g10b10 in 32-bit words, as on Apple Silicon panels
     video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, 30)
     ba = struct.pack("<HH4x", 2, 2)
@@ -84,7 +90,7 @@ def boot_args(adt_kva, adt_len):
     ba += struct.pack("<I4x", 0)
     ba += struct.pack("<QI", adt_kva, adt_len)
     assert len(ba) == 108
-    ba += b"debug=0x0 -v crab-boot-qemu\0".ljust(608, b"\0")
+    ba += (cmdline.encode() + b"\0").ljust(608, b"\0")
     return ba
 
 
@@ -137,7 +143,7 @@ def build_stub(tmp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=os.path.join(ROOT, "build", "crab-boot.bin"))
-    ap.add_argument("--scenario", choices=("ok", "fault"), default="ok")
+    ap.add_argument("--scenario", choices=("ok", "verbose", "fault"), default="ok")
     ap.add_argument("--out")
     ap.add_argument("--wait", type=float, default=4.0)
     args = ap.parse_args()
@@ -156,7 +162,11 @@ def main():
             adt_kva = 0x7_0000_0000 - RAM_BASE + VIRT_BASE
         ba_path = os.path.join(tmp, "ba.bin")
         with open(ba_path, "wb") as f:
-            f.write(boot_args(adt_kva, len(adt)))
+            # "ok" and "fault" use the boot screen, "verbose" the text dump.
+            cmdline = "debug=0x0 crab-boot-qemu"
+            if args.scenario == "verbose":
+                cmdline = "debug=0x0 -v crab-boot-qemu"
+            f.write(boot_args(adt_kva, len(adt), cmdline))
         adt_path = os.path.join(tmp, "adt.bin")
         with open(adt_path, "wb") as f:
             f.write(adt)
