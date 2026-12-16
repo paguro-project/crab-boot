@@ -160,20 +160,166 @@ static bool print_prop(const struct adt_prop *p, void *ctx)
 	return true;
 }
 
-struct child_ctx {
-	const struct adt *adt;
-	u32 count;
+/* Prints a NUL-terminated blob up to its first NUL. */
+static void print_nul_str(const u8 *v, u32 max)
+{
+	u32 n = 0;
+	while (n + 1 < max && v[n])
+		n++;
+	printf("%.*s", (int)n, (const char *)v);
+}
+
+/* Prints a property as a comma-separated string list (device trees do). */
+static void print_str_list(const struct adt_prop *p)
+{
+	if (!p)
+		return;
+	u32 off = 0;
+	while (off < p->length && p->value[off]) {
+		u32 len = 0;
+		while (off + len < p->length && p->value[off + len])
+			len++;
+		printf("%s%.*s", off ? ", " : "", (int)len,
+		       (const char *)(p->value + off));
+		off += len + 1;
+	}
+}
+
+/* First reg cell, big-endian, 0 when absent or shorter than 4 bytes. */
+static u64 reg_first(const struct adt_prop *reg)
+{
+	u64 v = 0;
+	if (!reg || reg->length < 4)
+		return 0;
+	for (u32 i = 0; i < 8 && i < reg->length; i++)
+		v = (v << 8) | reg->value[i];
+	return v;
+}
+
+/* True if the blob contains `needle` as a plain byte substring. */
+static bool blob_has(const u8 *v, u32 len, const char *needle)
+{
+	u32 n = 0;
+	while (needle[n])
+		n++;
+	if (len < n)
+		return false;
+	for (u32 i = 0; i + n <= len; i++) {
+		u32 k = 0;
+		while (k < n && v[i + k] == (u8)needle[k])
+			k++;
+		if (k == n)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Nodes the input and storage plans care about (docs-untracked/
+ * INPUT-DRIVERS.md §2 and §6, USB-SUPPORT.md §1 and §4). The summary at
+ * the end of the tree answers their open questions on the last screen,
+ * which is all that fits on the panel.
+ */
+struct adt_probe {
+	const char *label;
+	const char *needle; /* substring of the node name or compatible */
+	u64 reg;
+	bool found;
 };
 
-static bool print_child(const struct adt_node_hdr *node, void *ctx)
-{
-	struct child_ctx *c = ctx;
-	const struct adt_prop *name = adt_get_prop(c->adt, node, "name");
+static struct adt_probe g_probes[] = {
+	{ "sio",           "sio",           0, false },
+	{ "spi (spimc)",   "spimc",         0, false },
+	{ "hid-transport", "hid-transport", 0, false },
+	{ "dart-sio",      "dart-sio",      0, false },
+	{ "dart-usb",      "dart-usb",      0, false },
+	{ "usb-drd",       "usb-drd",       0, false },
+	{ "atc-phy",       "atc-phy",       0, false },
+	{ "nvme/ans",      "ans",           0, false },
+	{ "nvme node",     "nvme",          0, false },
+	{ "pci",           "pci",           0, false },
+	{ "aic",           "aic",           0, false },
+	{ "pmgr",          "pmgr",          0, false },
+	{ "usb-c (tps)",   "tps6598",       0, false },
+	{ "spmi/i2c",      "spmi",          0, false },
+};
 
-	printf("%s%.*s", c->count ? ", " : "  ", 32,
-	       name ? (const char *)name->value : "?");
-	c->count++;
+static void probe_node(const struct adt *adt, const struct adt_node_hdr *node)
+{
+	const struct adt_prop *name = adt_get_prop(adt, node, "name");
+	const struct adt_prop *compat = adt_get_prop(adt, node, "compatible");
+
+	for (u32 i = 0; i < ARRAY_SIZE(g_probes); i++) {
+		if (g_probes[i].found)
+			continue;
+		bool hit = (name && blob_has(name->value, name->length,
+					     g_probes[i].needle)) ||
+			   (compat && blob_has(compat->value, compat->length,
+					       g_probes[i].needle));
+		if (hit) {
+			g_probes[i].found = true;
+			g_probes[i].reg = reg_first(adt_get_prop(adt, node, "reg"));
+		}
+	}
+}
+
+static void dump_node(const struct adt *adt, const struct adt_node_hdr *node,
+		      u32 depth);
+
+struct dump_frame {
+	const struct adt *adt;
+	u32 depth;
+};
+
+static bool dump_child_node(const struct adt_node_hdr *node, void *ctx)
+{
+	struct dump_frame *f = ctx;
+	dump_node(f->adt, node, f->depth + 1);
 	return true;
+}
+
+static void dump_node(const struct adt *adt, const struct adt_node_hdr *node,
+		      u32 depth)
+{
+	const struct adt_prop *name = adt_get_prop(adt, node, "name");
+	const struct adt_prop *compat = adt_get_prop(adt, node, "compatible");
+	const struct adt_prop *reg = adt_get_prop(adt, node, "reg");
+
+	printf("%*s", (int)depth * 2, "");
+	if (name)
+		print_nul_str(name->value, name->length);
+	else
+		printf("(root)");
+	if (compat) {
+		printf("  [");
+		print_str_list(compat);
+		printf("]");
+	}
+	u64 r = reg_first(reg);
+	if (reg)
+		printf("  reg 0x%llx", r);
+	printf("\n");
+
+	probe_node(adt, node);
+
+	struct dump_frame f = { adt, depth };
+	if (!adt_for_each_child(adt, node, dump_child_node, &f))
+		printf("%*s<malformed child list>\n", (int)depth * 2, "");
+}
+
+static void adt_probe_summary(void)
+{
+	printf("\nADT probes (input/storage plans):\n");
+	for (u32 i = 0; i < ARRAY_SIZE(g_probes); i++) {
+		printf("  %-14s ", g_probes[i].label);
+		if (g_probes[i].found)
+			printf("found");
+		else
+			printf("MISSING");
+		if (g_probes[i].reg)
+			printf("  reg 0x%09llx", g_probes[i].reg);
+		printf("\n");
+	}
 }
 
 static void dump_adt(const struct boot_args *ba)
@@ -192,11 +338,10 @@ static void dump_adt(const struct boot_args *ba)
 	if (!adt_for_each_prop(&adt, root, print_prop, NULL))
 		printf("ADT: malformed property list\n");
 
-	struct child_ctx c = { &adt, 0 };
-	printf("ADT children:\n");
-	if (!adt_for_each_child(&adt, root, print_child, &c))
-		printf("\nADT: malformed child list");
+	printf("\nADT tree:\n");
+	dump_node(&adt, root, 0);
 	printf("\n");
+	adt_probe_summary();
 }
 
 #ifndef CRAB_TEST_PAYLOAD_MB
