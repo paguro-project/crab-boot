@@ -20,11 +20,11 @@ docker run --rm -v "$ROOT":/crab:ro -v "$DTB":/in/t8103-j313.dtb:ro \
     apt-get install -y -qq --no-install-recommends \
         gcc libc-dev device-tree-compiler >/dev/null
     mkdir -p /tmp/env && cp /crab/tests/host/libfdt_env_host.h /tmp/env/libfdt_env.h
-    gcc -O1 -Wall -I/tmp/env -I/crab/src -I/crab/src/libfdt \
-        /crab/tests/host/dt_test.c /crab/src/dt.c \
-        /crab/src/libfdt/fdt.c /crab/src/libfdt/fdt_ro.c \
-        /crab/src/libfdt/fdt_rw.c /crab/src/libfdt/fdt_strerror.c \
-        /crab/src/libfdt/fdt_wip.c -o /tmp/dt_test
+    gcc -O1 -Wall -I/tmp/env -I/crab/src/dt -I/crab/src/dt/libfdt \
+        /crab/tests/host/dt_test.c /crab/src/dt/dt.c \
+        /crab/src/dt/libfdt/fdt.c /crab/src/dt/libfdt/fdt_ro.c \
+        /crab/src/dt/libfdt/fdt_rw.c /crab/src/dt/libfdt/fdt_strerror.c \
+        /crab/src/dt/libfdt/fdt_wip.c -o /tmp/dt_test
     /tmp/dt_test /in/t8103-j313.dtb /tmp/dt-test.dtb
     dtc -q -I dtb -O dts /tmp/dt-test.dtb > /tmp/dt-test.dts
     echo "== /memreserve/"; grep memreserve /tmp/dt-test.dts

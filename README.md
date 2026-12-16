@@ -65,19 +65,16 @@ With the MMU off, all memory is Device memory: the code is built with `-mstrict-
 ```
 CMakeLists.txt    build (targets crab-boot, qemu-test, deploy)
 cmake/            bare-metal toolchain, image checks, deploy script
-src/start.S       entry point, self-relocation, exception vectors
-src/linker.ld     layout (PIE at 0, BSS and stack inside, padded to 16 KiB)
-src/main.c        M0: boot flow, verbose dump of boot_args/CPU/ADT, exception handler
-src/fb.[ch]       framebuffer primitives (x2r10g10b10 / x8r8g8b8)
-src/ui.[ch]       boot screen: logo, progress bar, status line
-src/boot_args.h   struct boot_args (XNU)
-src/adt.[ch]      Apple Device Tree reader
-src/console.[ch]  full-screen text console (verbose mode, exceptions)
-src/wdt.[ch]      T8103 watchdogs (disabled at entry)
-src/printf.[ch]   minimal vsnprintf
-src/text.[ch]     anti-aliased text from build-time glyph atlases
-src/dt.[ch]       flattened device tree fix-ups for Linux (memory, /chosen, framebuffer)
-src/libfdt/       libfdt from dtc v1.8.1 (BSD-2-Clause)
+src/core/         entry, self-relocation, exception vectors, boot flow,
+                  boot_args, printf/string, linker script
+src/mach/         Apple Silicon machine layer: ADT reader, framebuffer,
+                  T8103 watchdogs
+src/console/      full-screen text console and anti-aliased text
+src/ui/           boot screen: logo, progress bar, status line
+src/dt/           device tree fix-ups for Linux + vendored libfdt
+                  (dtc v1.8.1, BSD-2-Clause)
+src/drivers/      input stack: SIO mailbox, DART, SPI HID transport,
+                  HID report decoding, input events
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
 tests/qemu/       emulated test with a synthetic iBoot handoff
 tools/png2c.py    PNG to C array for the logo (Python standard library only)

@@ -46,7 +46,7 @@ set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
 set(CRAB_LOGO ${CMAKE_CURRENT_SOURCE_DIR}/assets/paguro-logo.png CACHE FILEPATH
     "Boot screen logo (8-bit RGB/RGBA PNG)")
 
-set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/linker.ld)
+set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/core/linker.ld)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -117,39 +117,46 @@ if(CRAB_TEST_PAYLOAD_MB GREATER 0)
     COMMENT "Generating a ${CRAB_TEST_PAYLOAD_MB} MiB test payload"
     VERBATIM
   )
-  list(APPEND CRAB_TEST_SOURCES src/payload_test.S)
-  set_source_files_properties(src/payload_test.S PROPERTIES
+  list(APPEND CRAB_TEST_SOURCES src/core/payload_test.S)
+  set_source_files_properties(src/core/payload_test.S PROPERTIES
     COMPILE_DEFINITIONS "CRAB_TEST_PAYLOAD_FILE=\"${CRAB_TEST_PAYLOAD_BIN}\""
     OBJECT_DEPENDS ${CRAB_TEST_PAYLOAD_BIN})
 endif()
 
 # libfdt (dtc v1.8.1), see src/libfdt/README.
 set(CRAB_LIBFDT_SOURCES
-  src/libfdt/fdt.c
-  src/libfdt/fdt_ro.c
-  src/libfdt/fdt_rw.c
-  src/libfdt/fdt_strerror.c
-  src/libfdt/fdt_wip.c
+  # libfdt (dtc v1.8.1)
+  src/dt/libfdt/fdt.c
+  src/dt/libfdt/fdt_ro.c
+  src/dt/libfdt/fdt_rw.c
+  src/dt/libfdt/fdt_strerror.c
+  src/dt/libfdt/fdt_wip.c
 )
 set_source_files_properties(${CRAB_LIBFDT_SOURCES} PROPERTIES
   COMPILE_OPTIONS "-Wno-sign-compare;-Wno-unused-parameter;-Wno-missing-field-initializers")
 
 add_executable(crab-boot
-  src/start.S
-  src/adt.c
-  src/console.c
-  src/dt.c
-  src/fb.c
-  src/main.c
-  src/printf.c
-  src/string.c
-  src/text.c
-  src/ui.c
-  src/wdt.c
+  # core: entry, relocation, boot flow, utilities
+  src/core/start.S
+  src/core/main.c
+  src/core/printf.c
+  src/core/string.c
+  # mach: Apple Silicon machine layer
+  src/mach/adt.c
+  src/mach/fb.c
+  src/mach/wdt.c
+  # console and boot screen
+  src/console/console.c
+  src/console/text.c
+  src/ui/ui.c
+  # dt: device tree fix-ups
+  src/dt/dt.c
+  ${CRAB_LIBFDT_SOURCES}
+  # generated: logo and font atlases
   ${CRAB_LOGO_C}
   ${CRAB_FACE_SOURCES}
+  # optional: size-test payload
   ${CRAB_TEST_SOURCES}
-  ${CRAB_LIBFDT_SOURCES}
 )
 
 set_target_properties(crab-boot PROPERTIES
@@ -160,7 +167,15 @@ set_target_properties(crab-boot PROPERTIES
   LINK_DEPENDS ${CRAB_LINKER_SCRIPT}
 )
 
-target_include_directories(crab-boot PRIVATE src src/libfdt)
+target_include_directories(crab-boot PRIVATE
+  src/core
+  src/mach
+  src/console
+  src/ui
+  src/dt
+  src/dt/libfdt
+  src/drivers
+)
 target_compile_definitions(crab-boot PRIVATE
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERSION="${CRAB_VERSION}">
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERBOSE=$<BOOL:${CRAB_VERBOSE}>>
