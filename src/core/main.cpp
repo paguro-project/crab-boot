@@ -18,6 +18,7 @@
 #include "sysreg.h"
 #include "ui.h"
 #include "wdt.h"
+#include "xhci.h"
 
 /* crabVersion, crabVerbose and crabTestPayloadMb come from CMake. */
 
@@ -421,6 +422,170 @@ static void inputVerboseSession(const struct bootArgs *ba)
 	InputQueue::reset();
 }
 
+/*
+ * R1 first light (docs-untracked/USB-SUPPORT.md U1-U2): bring up the xHCI
+ * host controller, report the port state and dump the descriptors of every
+ * device found. The xHCI window is the first reg cell of the usb-drd node
+ * (same layout the reference tracer3VerboseTracer uses); a plain "xhci" node wins
+ * when present, which is what the QEMU scenario provides.
+ */
+struct xhciFindCtx {
+	const struct adt *adt;
+	u64 regs;
+};
+
+static bool xhciFindChild(const struct adtNodeHdr *node, void *ctx)
+{
+	struct xhciFindCtx *f = static_cast<struct xhciFindCtx *>(ctx);
+	if (f->regs)
+		return false;
+	const struct adtProp *name = adtGetProp(f->adt, node, "name");
+	const struct adtProp *compat = adtGetProp(f->adt, node, "compatible");
+	bool hit =
+		(name && blobContains(name->value, name->length, "xhci")) ||
+		(compat && blobContains(compat->value, compat->length, "xhci")) ||
+		(name && blobContains(name->value, name->length, "usb-drd")) ||
+		(compat && blobContains(compat->value, compat->length, "usb-drd"));
+	if (hit) {
+		f->regs = regFirst(adtGetProp(f->adt, node, "reg"));
+		return false;
+	}
+	struct xhciFindCtx sub = { f->adt, 0 };
+	adtForEachChild(f->adt, node, xhciFindChild, &sub);
+	f->regs = sub.regs;
+	return !f->regs;
+}
+
+static u64 findXhciBase(const struct adt *adt)
+{
+	struct xhciFindCtx ctx = { adt, 0 };
+	const struct adtNodeHdr *root = adtRoot(adt);
+	const struct adtProp *name = adtGetProp(adt, root, "name");
+	const struct adtProp *compat = adtGetProp(adt, root, "compatible");
+	if ((name && blobContains(name->value, name->length, "xhci")) ||
+	    (compat && blobContains(compat->value, compat->length, "xhci")))
+		return regFirst(adtGetProp(adt, root, "reg"));
+	adtForEachChild(adt, root, xhciFindChild, &ctx);
+	return ctx.regs;
+}
+
+static void printHex(const u8 *v, u32 len)
+{
+	for (u32 i = 0; i < len; i++) {
+		if (i && i % 16 == 0)
+			printf("\n      ");
+		printf("%02x ", v[i]);
+	}
+	printf("\n");
+}
+
+static const char *portSpeedName(u32 speed)
+{
+	switch (speed) {
+	case 1: return "full-speed";
+	case 2: return "low-speed";
+	case 3: return "high-speed";
+	case 4: return "super-speed";
+	default: return "unknown";
+	}
+}
+
+static void usbVerboseSession(const struct bootArgs *ba)
+{
+	struct adt adt;
+	u64 pa = baKvaToPa(ba, ba->deviceTree);
+
+	if (!adtInit(&adt, (const void *)(uintptrT)pa, ba->deviceTreeSize))
+		return;
+
+	u64 regs = findXhciBase(&adt);
+	printf("\nusb: xHCI bring-up...\n");
+	if (!regs) {
+		printf("usb: no xHCI/usb-drd node in the ADT\n");
+		return;
+	}
+
+	static Xhci usb;
+	if (!usb.init(regs)) {
+		printf("usb: init failed\n");
+		return;
+	}
+	printf("usb: xHCI @ 0x%llx, %u ports, %u slots\n", regs, usb.maxPorts(),
+	       usb.slotCount());
+
+	static u8 cfgDesc[256];
+	for (u32 p = 1; p <= usb.maxPorts(); p++) {
+		usb.setPortPower(p);
+		u32 sc = 0;
+		for (u32 i = 0; i < 1000000; i++) {
+			sc = usb.portStatus(p);
+			if (sc & portCcs)
+				break;
+		}
+		if (!(sc & portCcs)) {
+			printf("usb: port %u: no device\n", p);
+			continue;
+		}
+		printf("usb: port %u up, %s\n", p,
+		       portSpeedName((sc & portSpeedMask) >> portSpeedShift));
+		if (!usb.resetPort(p)) {
+			printf("usb: port %u: reset failed\n", p);
+			continue;
+		}
+		u8 slot = usb.addressDevice(p);
+		if (!slot) {
+			printf("usb: port %u: no slot for the device\n", p);
+			continue;
+		}
+
+		/* Device descriptor (18 bytes). */
+		u8 devDesc[18];
+		const u8 getDev[8] = { 0x80, 6, 0x00, 0x01, 0, 0, 18, 0 };
+		if (!usb.controlTransfer(slot, getDev, devDesc, 18, true)) {
+			printf("usb: slot %u: GET_DESCRIPTOR(device) failed\n",
+			       slot);
+			continue;
+		}
+		printf("usb: slot %u: vid 0x%02x%02x pid 0x%02x%02x class 0x%02x\n",
+		       slot, devDesc[9], devDesc[8], devDesc[11], devDesc[10],
+		       devDesc[5]);
+		printHex(devDesc, 18);
+
+		/* Configuration descriptor: header first, then the whole thing. */
+		u8 cfgHead[9];
+		const u8 getCfgHead[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 9, 0 };
+		if (!usb.controlTransfer(slot, getCfgHead, cfgHead, 9, true)) {
+			printf("usb: slot %u: GET_DESCRIPTOR(config) failed\n",
+			       slot);
+			continue;
+		}
+		u32 total = cfgHead[2] | (cfgHead[3] << 8);
+		if (total > sizeof(cfgDesc))
+			total = sizeof(cfgDesc);
+		u8 getCfg[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 0, 0 };
+		getCfg[6] = (u8)(total & 0xff);
+		getCfg[7] = (u8)(total >> 8);
+		if (total > 9 &&
+		    !usb.controlTransfer(slot, getCfg, cfgDesc, total, true)) {
+			printf("usb: slot %u: config read failed\n", slot);
+			continue;
+		}
+		if (total <= 9) {
+			cfgDesc[0] = cfgHead[0];
+			cfgDesc[1] = cfgHead[1];
+			cfgDesc[2] = cfgHead[2];
+			cfgDesc[3] = cfgHead[3];
+			cfgDesc[4] = cfgHead[4];
+			for (u32 i = 5; i < 9; i++)
+				cfgDesc[i] = cfgHead[i];
+			total = 9;
+		}
+		printf("usb: slot %u: config %u bytes, %u interfaces\n", slot,
+		       total, cfgDesc[4]);
+		printHex(cfgDesc, total);
+	}
+}
+
 static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 			 const struct wdtState *wdt)
 {
@@ -437,6 +602,7 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 	printf("\n");
 	dumpAdt(ba);
 	inputVerboseSession(ba);
+	usbVerboseSession(ba);
 #if crabTestPayloadMb > 0
 	struct payloadResult r;
 	printf("\npayload test: %u MiB ... ", crabTestPayloadMb);

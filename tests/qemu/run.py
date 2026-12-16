@@ -23,6 +23,7 @@ import tempfile
 import time
 import zlib
 
+XHCI_BAR_PA = 0x20000000  # stub assigns the qemu-xhci BAR0 here
 RAM_BASE = 0x40000000
 RAM_SIZE = 1 << 30
 BOOT_ARGS_PA = 0x40110000  # QEMU puts its own DTB at 0x40000000-0x40100000
@@ -55,15 +56,23 @@ def adt_node(props, children=()):
     return out
 
 
-def fake_adt():
+def fake_adt(with_xhci=False):
     cpus = adt_node([("name", "cpus")], [
         adt_node([("name", f"cpu{i}"), ("reg", struct.pack("<I", i))])
         for i in range(2)
     ])
     chosen = adt_node([("name", "chosen"),
                        ("firmware-version", "qemu-fake-iboot")])
-    arm_io = adt_node([("name", "arm-io"),
-                       ("compatible", "arm-io,t8103")])
+    if with_xhci:
+        # The stub assigns the qemu-xhci BAR0 to XHCI_BAR_PA; advertise the
+        # window the way the real ADT does (8-byte big-endian reg).
+        arm_io = adt_node([("name", "arm-io"),
+                           ("compatible", "arm-io,t8103")],
+                          [adt_node([("name", "xhci"),
+                                     ("reg", struct.pack(">Q", XHCI_BAR_PA))])])
+    else:
+        arm_io = adt_node([("name", "arm-io"),
+                           ("compatible", "arm-io,t8103")])
     return adt_node([
         ("name", "device-tree"),
         ("compatible", b"J313AP\0AppleARM\0"),
@@ -126,7 +135,7 @@ def write_png(path, raw, w, h, stride, scale_down=2):
 
 # ---------------------------------------------------------------- run -----
 
-def build_stub(tmp):
+def build_stub(tmp, bar_pa=None):
     llvm = subprocess.run(["brew", "--prefix", "llvm"], capture_output=True,
                           text=True).stdout.strip()
     clang = os.path.join(llvm, "bin", "clang") if llvm else "clang"
@@ -134,8 +143,10 @@ def build_stub(tmp):
     obj = os.path.join(tmp, "stub.o")
     elf = os.path.join(tmp, "stub.elf")
     out = os.path.join(tmp, "stub.bin")
-    subprocess.run([clang, "--target=aarch64-none-elf", "-c",
-                    f"-DBOOT_ARGS_PA={BOOT_ARGS_PA:#x}", f"-DIMAGE_PA={IMAGE_PA:#x}",
+    defines = [f"-DBOOT_ARGS_PA={BOOT_ARGS_PA:#x}", f"-DIMAGE_PA={IMAGE_PA:#x}"]
+    if bar_pa is not None:
+        defines.append(f"-DXHCI_BAR_PA={bar_pa:#x}")
+    subprocess.run([clang, "--target=aarch64-none-elf", "-c", *defines,
                     os.path.join(ROOT, "tests", "qemu", "stub.S"), "-o", obj],
                    check=True)
     subprocess.run(["ld.lld", "--image-base=0", "-Ttext=0", "-e", "_stub", obj, "-o", elf], check=True)
@@ -146,7 +157,8 @@ def build_stub(tmp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=os.path.join(ROOT, "build", "crab-boot.bin"))
-    ap.add_argument("--scenario", choices=("ok", "verbose", "fault"), default="ok")
+    ap.add_argument("--scenario", choices=("ok", "verbose", "fault", "usb"),
+                    default="ok")
     ap.add_argument("--out")
     ap.add_argument("--wait", type=float, default=4.0)
     args = ap.parse_args()
@@ -157,17 +169,19 @@ def main():
         sys.exit(f"{image} not found: build first (cmake --build --preset default)")
 
     with tempfile.TemporaryDirectory() as tmp:
-        stub = build_stub(tmp)
-        adt = fake_adt()
+        with_xhci = args.scenario == "usb"
+        stub = build_stub(tmp, XHCI_BAR_PA if with_xhci else None)
+        adt = fake_adt(with_xhci)
         adt_kva = ADT_PA - RAM_BASE + VIRT_BASE
         if args.scenario == "fault":
             # Point the ADT at an unmapped address to exercise the vectors.
             adt_kva = 0x7_0000_0000 - RAM_BASE + VIRT_BASE
         ba_path = os.path.join(tmp, "ba.bin")
         with open(ba_path, "wb") as f:
-            # "ok" and "fault" use the boot screen, "verbose" the text dump.
+            # "ok" and "fault" use the boot screen, "verbose" and "usb" the
+            # text dump.
             cmdline = "debug=0x0 crab-boot-qemu"
-            if args.scenario == "verbose":
+            if args.scenario in ("verbose", "usb"):
                 cmdline = "debug=0x0 -v crab-boot-qemu"
             f.write(boot_args(adt_kva, len(adt), cmdline, os.path.getsize(image)))
         adt_path = os.path.join(tmp, "adt.bin")
@@ -176,7 +190,12 @@ def main():
         fb_path = os.path.join(tmp, "fb.raw")
 
         cmd = [
-            "qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3",
+            # highmem-ecam/mmio move the PCIe windows out of the low map in
+            # recent QEMU; the stub's ECAM base and BAR address assume the
+            # legacy layout.
+            "qemu-system-aarch64",
+            "-M", "virt,virtualization=on,gic-version=3,"
+                  "highmem-ecam=off,highmem-mmio=off",
             "-cpu", "max", "-smp", "1", "-m", "1G",
             "-display", "none", "-serial", "null", "-monitor", "stdio",
             "-device", f"loader,file={image},addr={IMAGE_PA:#x},force-raw=on",
@@ -184,6 +203,13 @@ def main():
             "-device", f"loader,file={adt_path},addr={ADT_PA:#x},force-raw=on",
             "-device", f"loader,file={stub},addr={STUB_PA:#x},cpu-num=0,force-raw=on",
         ]
+        if with_xhci:
+            # qemu-xhci on the virt PCIe root; the stub assigns its BAR0.
+            usb_disk = os.path.join(tmp, "usb.bin")
+            with open(usb_disk, "wb") as f:
+                f.write(b"\0" * (8 << 20))
+            cmd += ["-drive", f"if=none,id=usbhd,file={usb_disk},format=raw",
+                    "-device", "qemu-xhci", "-device", "usb-storage,drive=usbhd"]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
         time.sleep(args.wait)

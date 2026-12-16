@@ -164,6 +164,8 @@ add_executable(crab-boot
   src/drivers/hid.cpp
   src/drivers/input.cpp
   src/drivers/keymap.cpp
+  # drivers: xHCI host (USB ports)
+  src/drivers/xhci.cpp
   # generated: logo and font atlases
   ${CRAB_LOGO_SRC}
   ${CRAB_FACE_SOURCES}
@@ -248,7 +250,7 @@ add_custom_command(TARGET crab-boot POST_BUILD
 
 # Emulated smoke test (QEMU virt, EL2, synthetic boot_args/ADT/framebuffer).
 # Screenshots land in <build>/qemu-*.png.
-foreach(scenario ok verbose fault)
+foreach(scenario ok verbose fault usb)
   list(APPEND _qemu_cmds
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu/run.py
             --image ${CRAB_BIN} --scenario ${scenario}

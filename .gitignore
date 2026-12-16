@@ -1,5 +1,6 @@
 /build/
 .DS_Store
 .cache/
+__pycache__/
 /build-*/
 /docs-untracked/
