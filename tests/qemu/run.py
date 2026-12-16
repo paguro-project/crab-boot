@@ -9,7 +9,9 @@ a PNG so the console output can be inspected.
 This validates relocation, the console, printf, the ADT walker and the
 exception path. It says nothing about the real M1 hardware.
 
-Usage: tests/qemu/run.py [--scenario ok|fault] [--out build/qemu-ok.png]
+Usage: tests/qemu/run.py [--image build/crab-boot.bin] [--scenario ok|fault]
+                         [--out build/qemu-ok.png]
+(normally run through the CMake target: cmake --build --preset qemu-test)
 """
 
 import argparse
@@ -74,7 +76,8 @@ def fake_adt():
 # ---------------------------------------------------------- boot_args -----
 
 def boot_args(adt_kva, adt_len):
-    video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, 32 | (1 << 16))
+    # depth 30 = x2r10g10b10 in 32-bit words, as on Apple Silicon panels
+    video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, 30)
     ba = struct.pack("<HH4x", 2, 2)
     ba += struct.pack("<4Q", VIRT_BASE, RAM_BASE, RAM_SIZE, IMAGE_PA + 0x40000)
     ba += video
@@ -133,15 +136,16 @@ def build_stub(tmp):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--image", default=os.path.join(ROOT, "build", "crab-boot.bin"))
     ap.add_argument("--scenario", choices=("ok", "fault"), default="ok")
     ap.add_argument("--out")
     ap.add_argument("--wait", type=float, default=4.0)
     args = ap.parse_args()
     out_png = args.out or os.path.join(ROOT, "build", f"qemu-{args.scenario}.png")
 
-    image = os.path.join(ROOT, "build", "crab-boot.bin")
+    image = os.path.abspath(args.image)
     if not os.path.exists(image):
-        sys.exit("build/crab-boot.bin not found: run make first")
+        sys.exit(f"{image} not found: build first (cmake --build --preset default)")
 
     with tempfile.TemporaryDirectory() as tmp:
         stub = build_stub(tmp)

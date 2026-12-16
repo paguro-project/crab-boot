@@ -1,79 +1,86 @@
 # crab-boot
 
-Bootloader do projeto **Paguro** para Macs Apple Silicon (alvo inicial: MacBook Air M1, `MacBookAir10,1` / `j313`), escrito do zero.
+Bootloader for the **Paguro** project on Apple Silicon Macs (initial target: MacBook Air M1, `MacBookAir10,1` / `j313`), written from scratch.
 
-O objetivo final é receber o controle do iBoot, preparar o hardware e o device tree e carregar um kernel Linux, que por sua vez hospeda o XNU (ver `docs/` no repositório principal do Paguro).
+The end goal is to take over from iBoot, prepare the hardware and the device tree, and load a Linux kernel, which in turn hosts XNU.
 
-## Estado
+## Status
 
-| Marco | Descrição | Estado |
-|---|---|---|
-| **M0** | Console de texto no framebuffer do iBoot, dump de `boot_args`, CPU e raiz do ADT, vetores de exceção | Testado no QEMU, **falta testar no M1** |
-| M1 | Dump completo do ADT (árvore, `/chosen`, `/cpus`, memory map) | — |
-| M2 | Linux mainline com 1 CPU, `simpledrm` e initramfs | — |
-| M3 | SMP (spin-table) e inicialização dos cores Apple | — |
-| M4 | PCIe/Wi-Fi, USB-C | — |
-| M5 | Estágio 2 carregado do NVMe | — |
-| M6 | Carve-out e carga do XNU hospedado | — |
+| Milestone | Description                                                                                           | Status                                   |
+| --------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| **M0**    | Text console on the iBoot framebuffer, dump of `boot_args`, CPU state and ADT root, exception vectors | **Works on the M1** (MacBook Air, macOS 27.3) |
+| M1        | Full ADT dump (tree, `/chosen`, `/cpus`, memory map)                                                  | —                                        |
+| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | —                                        |
+| M3        | SMP (spin-table) and Apple core initialization                                                        | —                                        |
+| M4        | PCIe/Wi-Fi, USB-C                                                                                     | —                                        |
+| M5        | Stage 2 loaded from storage                                                                           | —                                        |
+| M6        | Memory carve-out and loading the hosted XNU                                                           | —                                        |
 
-## Regra de sala limpa
+## Clean-room rule
 
-Este projeto **não usa, não lê e não deriva código do m1n1 nem do U-Boot do Asahi**, cujos mantenedores proíbem o uso de ferramentas de IA. Fontes permitidas:
+Sources:
 
-- kernel Linux mainline: device trees `arch/arm64/boot/dts/apple/`, drivers, `Documentation/arch/arm64/booting.rst`;
-- código aberto da Apple (XNU, APSL): `pexpert/pexpert/arm64/boot.h`, `pexpert/pexpert/device_tree.h`, `pexpert/gen/device_tree.c`, `osfmk/arm64/start.s`;
-- ARM Architecture Reference Manual;
-- observação direta do hardware.
+- mainline Linux: device trees in `arch/arm64/boot/dts/apple/`, drivers, `Documentation/arch/arm64/booting.rst`;
+- Apple's open-source code (XNU, APSL): `pexpert/pexpert/arm64/boot.h`, `pexpert/pexpert/device_tree.h`, `pexpert/gen/device_tree.c`, `osfmk/arm64/start.s`;
+- the ARM Architecture Reference Manual;
+- direct observation of the hardware.
 
-Toda informação de hardware usada no código deve citar a fonte num comentário.
+Any hardware fact used in the code must cite its source in a comment.
 
-## Build
+## Building
 
-Requisitos (macOS):
-
-```sh
-brew install llvm lld
-```
+Requirements (macOS):
 
 ```sh
-make            # gera build/crab-boot.bin e roda as verificações da imagem
-make test       # roda no QEMU (brew install qemu) e salva build/qemu-*.png
-make install-cmd  # mostra o comando kmutil
+brew install llvm lld cmake ninja
+brew install qemu      # optional, for the emulated test
 ```
 
-A verificação (`make check`) garante que:
+```sh
+cmake --preset default                    # configure into build/ (Ninja + aarch64-none-elf toolchain)
+cmake --build --preset default            # produces build/crab-boot.elf and build/crab-boot.bin
+cmake --build --preset qemu-test          # runs under QEMU, saves build/qemu-*.png
+cmake --build --preset deploy             # copies the image + install script to /Volumes/PaguroBoot
+```
 
-- só existem relocações `R_AARCH64_RELATIVE`, as únicas que `start.S` aplica;
-- `_start` está no offset 0, que é o entry point passado ao `kmutil`;
-- os vetores de exceção estão alinhados a 2 KiB.
+The toolchain file (`cmake/toolchain-aarch64-none-elf.cmake`) uses Homebrew's clang and `llvm-objcopy` and calls `ld.lld` directly instead of going through the clang driver. The `compile_commands.json` generated in `build/` is picked up by clangd.
 
-## Instalação no Mac
+After every build, `cmake/check-image.cmake` verifies that:
 
-Ver [`docs/INSTALL.md`](docs/INSTALL.md).
+- the only dynamic relocations are `R_AARCH64_RELATIVE`, the only kind `start.S` applies;
+- `_start` is at offset 0, the entry point given to `kmutil`;
+- the exception vectors are 2 KiB aligned.
 
-## Como funciona (M0)
+## Installing on a Mac
 
-1. O iBoot salta para o offset 0 da imagem em EL2, com a MMU desligada e `x0` = endereço físico de `boot_args` (formato do XNU).
-2. `start.S` aplica as próprias relocações: a imagem é PIE linkada em 0, e o endereço de carga é desconhecido. Depois zera a BSS, monta a pilha e instala os vetores.
-3. `main.c` lê o framebuffer de `boot_args.Video`, sobe o console de texto (fonte 8x16 do Linux, escala 2x em telas ≥ 1920 px) e imprime o estado recebido.
-4. Exceções mostram ESR/ELR/FAR/SPSR, os registradores e o offset do ELR na imagem. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
+See [`docs/INSTALL.md`](docs/INSTALL.md).
 
-Com a MMU desligada, toda a memória é Device: o código é compilado com `-mstrict-align` e `-mgeneral-regs-only`, e o console não faz scroll (volta ao topo).
+## How it works (M0)
 
-## Estrutura
+1. iBoot jumps to offset 0 of the image at EL2, with the MMU off and `x0` = physical address of `boot_args` (XNU's format).
+2. `start.S` applies its own relocations: the image is a PIE linked at 0, and the load address is not known in advance. It then clears the BSS, sets up the stack and installs the vectors.
+3. `main.c` reads the framebuffer from `boot_args.Video`, brings up the text console (Linux's 8x16 font, scaled 2x on screens ≥ 1920 px wide) and prints the state it received.
+4. Exceptions print ESR/ELR/FAR/SPSR, the registers and the ELR offset inside the image. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
+
+With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`, and the console does not scroll (it wraps to the top).
+
+## Layout
 
 ```
-src/start.S       entrada, auto-relocação, vetores de exceção
-src/linker.ld     layout (PIE em 0, BSS e pilha dentro da imagem)
-src/main.c        M0: dump de boot_args/CPU/ADT, tratador de exceção
+CMakeLists.txt    build (targets crab-boot, qemu-test, deploy)
+cmake/            bare-metal toolchain, image checks, deploy script
+src/start.S       entry point, self-relocation, exception vectors
+src/linker.ld     layout (PIE at 0, BSS and stack inside, padded to 16 KiB)
+src/main.c        M0: dump of boot_args/CPU/ADT, exception handler
 src/boot_args.h   struct boot_args (XNU)
-src/adt.[ch]      leitura do Apple Device Tree
-src/console.[ch]  console de texto no framebuffer
-src/printf.[ch]   vsnprintf mínimo
-src/font_8x16.c   fonte VGA 8x16 (do Linux, GPL-2.0)
-tests/qemu/       teste emulado com handoff sintético
+src/adt.[ch]      Apple Device Tree reader
+src/console.[ch]  framebuffer text console
+src/wdt.[ch]      T8103 watchdogs (disabled at entry)
+src/printf.[ch]   minimal vsnprintf
+src/font_8x16.c   VGA 8x16 font (from Linux, GPL-2.0)
+tests/qemu/       emulated test with a synthetic iBoot handoff
 ```
 
-## Licença
+## License
 
-GPL-2.0. Ver [`LICENSE`](LICENSE).
+GPL-2.0. See [`LICENSE`](LICENSE).

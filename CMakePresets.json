@@ -1,0 +1,18 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "crab-boot (aarch64-none-elf, clang/lld)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64-none-elf.cmake"
+    }
+  ],
+  "buildPresets": [
+    { "name": "default", "configurePreset": "default" },
+    { "name": "qemu-test", "configurePreset": "default", "targets": ["qemu-test"] },
+    { "name": "deploy", "configurePreset": "default", "targets": ["deploy"] }
+  ]
+}

@@ -9,12 +9,16 @@
 #include "console.h"
 #include "printf.h"
 #include "sysreg.h"
+#include "wdt.h"
 
 #ifndef CRAB_VERSION
 #define CRAB_VERSION "unknown"
 #endif
 
 extern char _start[], __stack_top[];
+
+/* start.S: boot progress square at x = index * 64 px (see there). */
+void fb_mark(u64 index, const struct boot_args *ba);
 
 static u64 g_load_base;
 
@@ -142,6 +146,12 @@ static void dump_adt(const struct boot_args *ba)
 void crab_main(const struct boot_args *ba, u64 load_base)
 {
 	g_load_base = load_base;
+	fb_mark(3, ba); /* checkpoint 3: in C */
+
+	/* Stop the watchdogs first: anything slow below would get us reset. */
+	struct wdt_state wdt;
+	wdt_disable(&wdt);
+	fb_mark(4, ba); /* checkpoint 4: watchdogs disabled */
 
 	struct fb_info fb = {
 		.base = ba->video.base & ~3ull,
@@ -151,14 +161,19 @@ void crab_main(const struct boot_args *ba, u64 load_base)
 		.bpp = (u32)(ba->video.depth & 0xff),
 	};
 
-	/* Without a console there is no way to report anything: stop. */
-	if (!console_init(&fb))
+	if (!console_init(&fb)) {
+		/* No console: a long row of squares means "unsupported format". */
+		for (u64 i = 5; i < 30; i++)
+			fb_mark(i, ba);
 		halt();
+	}
 	console_clear();
 
 	printf("crab-boot %s - M0\n", CRAB_VERSION);
 	printf("==================\n\n");
 	dump_cpu_state(load_base);
+	printf("\n");
+	wdt_print(&wdt);
 	printf("\n");
 	dump_boot_args(ba);
 	printf("\n");

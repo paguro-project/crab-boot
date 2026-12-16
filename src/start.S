@@ -28,6 +28,10 @@ _start:
 	mov	x19, x0				/* x19 = boot_args (PA) */
 	adr	x20, _start			/* x20 = load base */
 
+	mov	x0, #0				/* checkpoint 0: entered */
+	mov	x1, x19
+	bl	fb_mark
+
 	/* Apply R_AARCH64_RELATIVE relocations (link base is 0). */
 	adr	x1, __rela_start
 	adr	x2, __rela_end
@@ -42,6 +46,10 @@ _start:
 	str	x5, [x20, x3]
 	b	1b
 2:
+	mov	x0, #1				/* checkpoint 1: relocated */
+	mov	x1, x19
+	bl	fb_mark
+
 	/* Clear .bss (it is zero in the file, but be safe on re-entry). */
 	adr	x1, __bss_start
 	adr	x2, __bss_end
@@ -64,6 +72,10 @@ _start:
 5:	msr	vbar_el1, x2
 6:	isb
 
+	mov	x0, #2				/* checkpoint 2: stack + vectors */
+	mov	x1, x19
+	bl	fb_mark
+
 	mov	x0, x19
 	mov	x1, x20
 	bl	crab_main
@@ -71,6 +83,36 @@ _start:
 .Lhang:
 	wfe
 	b	.Lhang
+
+/*
+ * void fb_mark(u64 index, const struct boot_args *ba)
+ *
+ * Boot progress marker usable before any C code runs: paints a 48x48
+ * white square at x = index * 64 px, top of the screen, straight into the
+ * framebuffer iBoot left running (boot_args.Video, offsets from boot_args.h:
+ * base @ 40, row_bytes @ 56). All-ones is white in both the 30-bit
+ * (x2r10g10b10) and 32-bit formats. Uses only x0-x8, no stack.
+ */
+	.globl	fb_mark
+fb_mark:
+	cbz	x1, 9f
+	ldr	x2, [x1, #40]			/* video.base */
+	and	x2, x2, #~3			/* low 2 bits are flags */
+	cbz	x2, 9f
+	ldr	x3, [x1, #56]			/* video.row_bytes */
+	mov	x4, #(64 * 4)
+	madd	x2, x0, x4, x2
+	mov	x5, #48				/* rows */
+	mov	w6, #0xffffffff
+1:	mov	x7, #48				/* pixels per row */
+	mov	x8, x2
+2:	str	w6, [x8], #4
+	subs	x7, x7, #1
+	b.ne	2b
+	add	x2, x2, x3
+	subs	x5, x5, #1
+	b.ne	1b
+9:	ret
 
 /*
  * Exception vectors. M0 never expects an exception: every entry saves the

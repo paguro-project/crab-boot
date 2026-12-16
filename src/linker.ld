@@ -4,7 +4,7 @@
  *
  * The raw image handed to kmutil is produced with objcopy -O binary and
  * only covers PROGBITS data. iBoot reserves memory for the size of that
- * file, so .bss and the stack are folded into .data, and the Makefile
+ * file, so .bss and the stack are folded into .data, and the build
  * passes --set-section-flags .data=contents to objcopy: they are emitted
  * as zeros and become part of the image instead of overlapping whatever
  * iBoot places after it. (lld keeps .data as NOBITS when it only holds
@@ -61,9 +61,15 @@ SECTIONS
 		__stack_top = .;
 
 		QUAD(0)
+
+		/*
+		 * Pad the image to the 16 KiB page size. With an unaligned
+		 * size (0x149a8 bytes) iBoot panicked while loading the
+		 * boot object, before running a single instruction of ours.
+		 */
+		. = ALIGN(16384);
 	}
 
-	. = ALIGN(16384);
 	_end = .;
 
 	/DISCARD/ : {

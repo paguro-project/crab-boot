@@ -2,8 +2,10 @@
 /*
  * Text console on top of the framebuffer iBoot leaves running.
  *
- * Pixels are written as 32-bit words. White is all ones and black all
- * zeros, which is correct for both x8r8g8b8 and x2r10g10b10, so the exact
+ * Pixels are written as 32-bit words. boot_args.Video.v_depth is 32
+ * (x8r8g8b8) or 30 (x2r10g10b10, still one 32-bit word per pixel): XNU's
+ * osfmk/console/video_console.c handles both depths the same way for text.
+ * White is all ones and black all zeros in both formats, so the exact
  * pixel format does not matter for M0.
  *
  * When the last row is reached the console wraps back to the top (clearing
@@ -50,7 +52,8 @@ static void clear_row(u32 row)
 
 bool console_init(const struct fb_info *fb)
 {
-	if (!fb->base || fb->bpp != 32 || fb->stride < fb->width * 4)
+	if (!fb->base || (fb->bpp != 32 && fb->bpp != 30) ||
+	    fb->stride < fb->width * 4)
 		return false;
 
 	con.base = (volatile u32 *)(uintptr_t)fb->base;

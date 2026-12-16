@@ -12,7 +12,7 @@ struct fb_info {
 	u32 bpp;
 };
 
-/* Returns false if the framebuffer format is not supported (only 32 bpp). */
+/* Returns false if the framebuffer format is not supported (depth 30 or 32). */
 bool console_init(const struct fb_info *fb);
 void console_clear(void);
 void console_putc(char c);

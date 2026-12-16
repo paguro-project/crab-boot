@@ -1,129 +1,190 @@
-# Instalação do crab-boot no MacBook Air M1
+# Installing crab-boot on a MacBook Air M1
 
-> **Atenção:** estes passos alteram o particionamento do SSD e a política de segurança de um volume. O macOS principal não é modificado, mas **faça backup (Time Machine) antes de começar**. Nada aqui foi testado ainda em hardware: o M0 é justamente o primeiro teste.
+> **Warning:** these steps repartition a disk and change the security policy of one macOS installation. The primary macOS is not modified, but **back up first (Time Machine)**. M0 has been tested on a MacBook Air M1 (j313) with macOS 27.3, booting from an external SATA SSD over USB.
 
-## Visão geral
+## Overview
 
-Os Macs Apple Silicon só dão boot em código próprio por meio de uma **instalação de macOS secundária** em **Permissive Security**, cujo kernel é substituído por um "custom boot object" instalado com `kmutil configure-boot`. O iBoot dessa instalação carrega o nosso binário no lugar do kernel do macOS.
+Apple Silicon Macs only boot custom code through a **secondary macOS installation** set to **Permissive Security**, whose kernel is replaced by a "custom boot object" installed with `kmutil configure-boot`. That installation's iBoot then loads our binary instead of the macOS kernel.
 
 ```
-SSD
-├── MacHD (macOS principal)       ← intocado, Full Security
-└── CrabBoot (macOS secundário)   ← Permissive Security + crab-boot.bin
+Internal SSD
+└── MacHD (primary macOS)          ← untouched, Full Security
+
+External SSD (dedicated to the project)
+├── EFI                            ← created by GPT
+└── APFS container
+    ├── Paguro (secondary macOS)   ← Permissive Security, boot object = crab-boot
+    └── PaguroBoot                 ← crab-boot.bin + install-crab-boot.sh (unencrypted)
 ```
 
-## 0. Pré-requisitos
+The whole disk is a single APFS container. When Linux partitions are needed (later milestones), the container is shrunk with `diskutil apfs resizeContainer` and the freed space is partitioned.
 
-| Item | Situação no seu Mac (15/12/2026) |
+> **External disks work.** iBoot loads a custom boot object for an install on an external disk: the boot object and the LocalPolicy are kept on the internal SSD (`iSCPreboot`), keyed by the install's volume group UUID. The only external-disk quirk is the admin user list (step 4). External NVMe enclosures that stall on long reads are not usable for the macOS install; a SATA SSD in a USB enclosure worked.
+
+## 0. Requirements
+
+| Item | Notes |
 |---|---|
-| Espaço livre para a partição | **Só ~15 GB livres**: é preciso liberar espaço. Uma instalação de macOS 27 precisa de uns 30–40 GB |
-| macOS | 27.2.1 |
-| Backup | Fazer antes do passo 1 |
-| Usuário administrador | Necessário para autorizar a mudança de política |
+| Project disk | External SSD erased as a single APFS container with a volume named **Paguro**. A full macOS 27 install needs roughly 30–40 GB |
+| macOS | **Same version and build as the primary install** (`sw_vers`). An installer older than the running system greys out every target disk |
+| Backup | Before step 1 |
+| Administrator account | Needed to authorize the policy change |
 
-Quando houver um instalador próprio (marco futuro), a partição poderá ser um "stub" de poucos GB. Por enquanto, usamos uma instalação completa feita pelo instalador da Apple.
+Once crab-boot has its own installer (future milestone), the partition can be a "stub" of a few GB. For now we use a full install made by Apple's installer.
 
-## 1. Criar a partição
+## 1. Prepare the disk
 
-1. Abra o **Utilitário de Disco** → menu **Visualizar → Mostrar Todos os Dispositivos**.
-2. Selecione o dispositivo físico (o SSD da Apple, não o volume) → **Particionar**.
-3. Clique em **+** → **Adicionar Partição** (não "Adicionar Volume"). Formato **APFS**, nome **CrabBoot**, tamanho **40 GB**.
-4. Aplique. O contêiner do macOS principal é redimensionado sem apagar dados.
-
-Tem que ser uma **partição (contêiner APFS) separada**, não um volume dentro do contêiner do macOS principal.
-
-## 2. Instalar o macOS na partição
+Done from Terminal on the primary macOS. **Double-check the disk identifier**: it changes when disks are reconnected.
 
 ```sh
-softwareupdate --list-full-installers
-softwareupdate --fetch-full-installer --full-installer-version 27.2.1
+diskutil list external physical
+diskutil info disk4 | grep -E 'Media Name|Location'   # must be the external project SSD
+diskutil eraseDisk APFS Paguro GPT disk4
 ```
 
-Abra o instalador baixado em `/Applications`, escolha o disco **CrabBoot** e conclua a instalação e o Assistente de Configuração (crie um usuário administrador; não é preciso entrar com Apple ID).
+This leaves an EFI partition and one APFS container with a volume named **Paguro**. If the disk was a Time Machine destination, remove it first (`tmutil destinationinfo`, `sudo tmutil removedestination <ID>`), or the erase may fail with the disk busy.
 
-## 3. Gerar o binário
+## 2. Install macOS on the Paguro volume
 
-No macOS principal:
+```sh
+sw_vers -productVersion                       # e.g. 27.3
+softwareupdate --list-full-installers
+softwareupdate --fetch-full-installer --full-installer-version "$(sw_vers -productVersion)"
+```
+
+Open the downloaded installer in `/Applications`, pick the **Paguro** volume and finish the install and the Setup Assistant (create an administrator user; an Apple ID is not needed).
+
+### Troubleshooting the install
+
+- **"Continue" stays disabled and every disk is greyed out:** the installer is older than the running macOS (e.g. a 27.2.1 installer on a 27.3 system). Delete the old `Install macOS ….app` and fetch the installer matching `sw_vers`.
+- **"Failed to download required installer asset (SFR)… An additional N GB of space is needed":** the installer found a newer system recoveryOS (SFR) online and tries to stage it in the internal `Apple_APFS_Recovery` partition (fixed ~5.4 GB), which is too small. It is not about free space on the target or on the main volume (check `/var/log/install.log`). Update the primary macOS through Software Update first (which replaces the SFR in place), then use the installer for that same version.
+- The full installer (~17 GB) is downloaded to `/Applications` on the internal disk. macOS purges caches and other purgeable data to make room, so the "available" figure shown by Finder or the installer already counts that space: deleting an old installer may free less than its size. If `softwareupdate --fetch-full-installer` fails for lack of space, clear large caches first (e.g. `ccache -C`, `brew cleanup -s`).
+
+## 3. Build and deploy the binary
+
+On the primary macOS, with the project SSD connected:
 
 ```sh
 cd crab-boot
-make
-make test        # opcional: confere no QEMU
+cmake --preset default
+cmake --build --preset default
+cmake --build --preset qemu-test   # optional: check it under QEMU
+cmake --build --preset deploy      # copy to the PaguroBoot volume
 ```
 
-Copie `build/crab-boot.bin` para um **pendrive** (APFS ou FAT32). No recoveryOS é o caminho mais simples, porque os volumes de dados podem estar bloqueados pelo FileVault.
+`deploy` writes two files to **PaguroBoot**, an unencrypted APFS volume in the same container as the macOS install:
 
-## 4. Entrar no recoveryOS (1TR)
+- `crab-boot.bin`: the raw image;
+- `install-crab-boot.sh`: runs `kmutil configure-boot` with the right arguments (version, build time and SHA-256 are in its header).
 
-1. Desligue o Mac.
-2. Mantenha o botão de energia pressionado até aparecer **"Carregando opções de inicialização"**.
-3. Escolha **Opções** → **Continuar**, selecione um usuário administrador e digite a senha.
-4. Menu **Utilitários → Terminal**.
-
-## 5. Permissive Security no volume CrabBoot
-
-Descubra o Volume Group UUID da instalação CrabBoot:
+A separate volume is used because, once macOS is installed, the **Paguro** volume becomes a sealed, read-only system volume, and its data volume may be locked by FileVault in recoveryOS. APFS volumes share the container's space, so no repartitioning is needed. Create it once:
 
 ```sh
-diskutil apfs listVolumeGroups
+diskutil apfs addVolume <container, e.g. disk5> APFS PaguroBoot
 ```
 
-Mude a política **apenas desse volume**:
+The paths are CMake cache variables: `CRAB_DEPLOY_DIR` (default `/Volumes/PaguroBoot`) and `CRAB_BOOT_VOLUME` (default `/Volumes/Paguro`).
+
+## 4. Copy the admin list for recoveryOS (once)
+
+On Apple Silicon, holding the power button always opens the recoveryOS of the **internal** SSD, whatever the default startup disk is. That recoveryOS can configure the external install, but `kmutil` looks for the list of administrators in the internal `iSCPreboot` volume, where the boot files and the LocalPolicy of external installs are kept. The user records of the Paguro install only exist on the external disk's Preboot volume, so `kmutil` fails with:
+
+```
+Could not open admin user list .../iSCPreboot/<UUID>/var/db/AdminUserRecoveryInfo.plist
+```
+
+Fix it once, booted into the **Paguro** macOS (before installing crab-boot, while it still boots macOS):
 
 ```sh
-bputil -n -v <UUID-do-grupo-CrabBoot>
-bputil -d -v <UUID-do-grupo-CrabBoot>     # conferir: deve indicar Permissive Security
+G=<Paguro-volume-group-UUID>      # diskutil apfs listVolumeGroups
+sudo mkdir -p /System/Volumes/iSCPreboot/$G/var/db
+sudo cp -p /System/Volumes/Preboot/$G/var/db/AdminUserRecoveryInfo.plist \
+           /System/Volumes/iSCPreboot/$G/var/db/
 ```
 
-O `bputil` vai pedir usuário e senha de um administrador.
+If `kmutil` then asks for `AllUsersInfo.plist` or `CryptoUserInfo.plist`, copy them the same way. The administrator to use in step 6 is the user created during the Paguro install.
 
-> Se o `kmutil` do passo 6 recusar a política, uma alternativa é ajustar pelo **Utilitário de Segurança da Inicialização** (menu Utilitários) para Segurança Reduzida no volume CrabBoot e, no Terminal, rodar `csrutil disable` escolhendo o CrabBoot. Anote a mensagem de erro para ajustarmos este guia.
+## 5. Enter recoveryOS and lower the security of Paguro
 
-## 6. Instalar o crab-boot
+1. Shut down the Mac.
+2. Press and hold the power button until **"Loading startup options"** appears.
+3. Choose **Options** → **Continue**, select an administrator and enter the password.
+4. Menu **Utilities → Startup Security Utility**: select **Paguro** and choose **Reduced Security**. `kmutil configure-boot` requires it, and lowers it further to Permissive Security when it installs the boot object.
+5. Menu **Utilities → Terminal**.
+
+## 6. Install crab-boot
+
+```sh
+sh /Volumes/PaguroBoot/install-crab-boot.sh
+```
+
+Answer `y` to the Permissive Security prompt and log in with the Paguro administrator. If the macOS install is mounted somewhere else in recoveryOS, pass its path: `sh /Volumes/PaguroBoot/install-crab-boot.sh /Volumes/<install>`. The script runs:
 
 ```sh
 kmutil configure-boot \
-    -c /Volumes/<pendrive>/crab-boot.bin \
-    --raw --entry-point 0 --lowest-virtual-address 0 \
-    -v /Volumes/CrabBoot
+    -c /Volumes/PaguroBoot/crab-boot.bin \
+    --raw --entry-point 0x0 --lowest-virtual-address 0x0 \
+    -v /Volumes/Paguro
 ```
 
-Os valores `0`/`0` vêm do formato da imagem: ela é independente de posição e a entrada é o primeiro byte. Se o `kmutil` ou o iBoot rejeitarem o valor 0, anote a mensagem: a imagem aceita qualquer par consistente, e ajustamos o Makefile.
+The `0x0`/`0x0` values follow from the image format: it is position-independent and the entry point is its first byte.
 
-## 7. Dar boot
+kmutil wraps the image unchanged in an IM4P of type `fuos` and stores it, with the LocalPolicy, under `/System/Volumes/iSCPreboot/<UUID>/` on the internal SSD (`boot/<hash>/System/Library/Caches/com.apple.kernelcaches/kernelcache.custom.*`).
 
-1. Desligue o Mac.
-2. Mantenha o botão de energia pressionado até as opções de inicialização.
-3. Escolha **CrabBoot**.
+**`Boot policy error: Error setting 3rd party kexts tag: code pairing (17)`:** nothing was installed. In Startup Security Utility select Paguro, lower its security again (Reduced Security) and rerun the script.
 
-**Resultado esperado (M0):** a tela fica preta e mostra, em texto branco:
+## 7. Boot it
 
-- `crab-boot <versão> - M0`;
-- o estado da CPU (EL, MIDR, SCTLR, HCR, CNTFRQ) e o endereço de carga;
-- os campos de `boot_args` (memória, framebuffer, ADT, cmdline);
-- as propriedades e os filhos da raiz do ADT;
+1. Shut down the Mac.
+2. Press and hold the power button until the startup options appear.
+3. Choose **Paguro**.
+
+**Expected result (M0):** the screen turns black and shows, in white text:
+
+- `crab-boot <version> - M0`;
+- the CPU state (EL, MIDR, SCTLR, HCR, CNTFRQ) and the load address;
+- the state of the watchdogs as left by iBoot (they are then disabled);
+- the `boot_args` fields (memory, framebuffer, ADT, cmdline);
+- the properties and children of the ADT root;
 - `M0 done. Hold the power button to shut down.`
 
-**Tire uma foto da tela.** Ela é o dado de entrada do próximo marco.
+Before the console is up, the code draws white squares along the top of the screen as checkpoints:
 
-Outros resultados possíveis, todos úteis:
-
-| O que aparece | Interpretação provável |
+| Squares | Reached |
 |---|---|
-| Logo da Apple parado | O iBoot não saltou para o binário, ou o código parou antes do console (por exemplo, relocação inválida) |
-| Tela preta sem texto | O console não subiu (formato do framebuffer diferente de 32 bpp) ou o endereço do framebuffer está errado |
-| `*** EXCEPTION ...` | O código rodou e falhou num ponto conhecido: a foto mostra ESR/ELR/FAR e o offset para `llvm-addr2line` |
-| Volta para o boot picker ou reinicia | O iBoot rejeitou o objeto (assinatura, formato ou política) |
+| 1 | entered `_start` |
+| 2 | relocated |
+| 3 | stack and exception vectors set |
+| 4 | in C |
+| 5 | watchdogs disabled |
+| a long row | the framebuffer format is not supported |
 
-## 8. Voltar ao macOS
+Other outcomes:
 
-Desligue com o botão de energia (segure ~10 s), ligue segurando o botão e escolha **MacHD**. O disco de inicialização padrão continua sendo o macOS principal.
+| What you see | Likely meaning |
+|---|---|
+| Apple logo, then a reboot, repeated until recoveryOS | iBoot panicked while loading the object (see below), or a watchdog reset the machine |
+| `*** EXCEPTION ...` | The code ran and failed at a known point: the photo shows ESR/ELR/FAR and the offset for `llvm-addr2line` |
 
-## Atualizar o binário
+### Reading iBoot panics
 
-Repita os passos 3, 4 e 6. Cada atualização exige passar pelo 1TR até o marco M5 (estágio 2 carregado do NVMe).
+When iBoot panics, macOS saves a report on the next boot of the primary system in `/System/Volumes/Preboot/DiagnosticReports/panic-base+socd-*.panic` (`"panicString" : "SOCD report detected: (iBoot panic)"`). The `SOCDContainer` field is base64; decoding it shows the iBoot build, a backtrace and a trace of FourCC codes such as `3000f(66756f73)`, which is `fuos`: the custom boot object was being processed.
 
-## Desfazer
+```sh
+python3 -c 'import json,base64,sys; d=json.loads(open(sys.argv[1]).read().split("\n",1)[1]); print(base64.b64decode(d["SOCDContainers"][0]["SOCDContainer"]).decode("latin1"))' <file> | strings
+```
 
-- **Remover o crab-boot:** no Utilitário de Segurança da Inicialização, volte o CrabBoot para **Segurança Total**, ou rode `bputil -f -v <UUID>`.
-- **Remover tudo:** apague a partição CrabBoot no Utilitário de Disco e expanda o contêiner do macOS principal.
+A known cause: an image whose size is not a multiple of the 16 KiB page size makes iBoot panic before running a single instruction. The linker script pads the image and the build checks it.
+
+## 8. Back to macOS
+
+Shut down with the power button (hold ~10 s), power on holding the button and choose **MacHD**. The default startup disk stays the primary macOS.
+
+## Updating the binary
+
+Repeat step 3 (`cmake --build --preset deploy`), then steps 5 and 6. Step 4 is needed only once. Every update goes through 1TR until milestone M5 (stage 2 loaded from storage).
+
+## Undo
+
+- **Remove crab-boot:** in Startup Security Utility set Paguro back to **Full Security**.
+- **Remove everything:** erase the external SSD in Disk Utility, and delete `/System/Volumes/iSCPreboot/<UUID>/var/db` on the internal SSD.
