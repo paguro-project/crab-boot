@@ -1,20 +1,33 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# Builds and runs dt_test in the stage 1 container (gcc, libc, dtc) against
-# build/stage1/t8103-j313.dtb, and prints the patched nodes.
+# Builds and runs dt_test in a Debian container (gcc, libc, dtc) against a
+# t8103-j313.dtb, and prints the patched nodes.
+#
+# Usage: tests/host/run.sh [path/to/t8103-j313.dtb]
+# The DTB comes from a mainline Linux build (the t8103-j313 device tree in
+# arch/arm64/boot/dts/apple); the default path is build/t8103-j313.dtb.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-docker run --rm -v "$ROOT":/crab:ro -v "$ROOT/build":/out crab-stage1 sh -euc '
+DTB=${1:-$ROOT/build/t8103-j313.dtb}
+if [ ! -f "$DTB" ]; then
+    echo "DTB not found: $DTB (pass the path as the first argument)" >&2
+    exit 1
+fi
+docker run --rm -v "$ROOT":/crab:ro -v "$DTB":/in/t8103-j313.dtb:ro \
+    debian:trixie sh -euc '
+    apt-get update -qq >/dev/null
+    apt-get install -y -qq --no-install-recommends \
+        gcc libc-dev device-tree-compiler >/dev/null
     mkdir -p /tmp/env && cp /crab/tests/host/libfdt_env_host.h /tmp/env/libfdt_env.h
     gcc -O1 -Wall -I/tmp/env -I/crab/src -I/crab/src/libfdt \
         /crab/tests/host/dt_test.c /crab/src/dt.c \
         /crab/src/libfdt/fdt.c /crab/src/libfdt/fdt_ro.c \
         /crab/src/libfdt/fdt_rw.c /crab/src/libfdt/fdt_strerror.c \
         /crab/src/libfdt/fdt_wip.c -o /tmp/dt_test
-    /tmp/dt_test /out/stage1/t8103-j313.dtb /out/dt-test.dtb
-    dtc -q -I dtb -O dts /out/dt-test.dtb > /out/dt-test.dts
-    echo "== /memreserve/"; grep memreserve /out/dt-test.dts
-    echo "== memory";      grep -A3 "memory@800000000 {" /out/dt-test.dts
-    echo "== chosen";      sed -n "/chosen {/,/^\t};/p" /out/dt-test.dts | grep -v "^\s*$" | head -30
+    /tmp/dt_test /in/t8103-j313.dtb /tmp/dt-test.dtb
+    dtc -q -I dtb -O dts /tmp/dt-test.dtb > /tmp/dt-test.dts
+    echo "== /memreserve/"; grep memreserve /tmp/dt-test.dts
+    echo "== memory";      grep -A3 "memory@800000000 {" /tmp/dt-test.dts
+    echo "== chosen";      sed -n "/chosen {/,/^\t};/p" /tmp/dt-test.dts | grep -v "^\s*$" | head -30
 '

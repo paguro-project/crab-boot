@@ -123,28 +123,6 @@ if(CRAB_TEST_PAYLOAD_MB GREATER 0)
     OBJECT_DEPENDS ${CRAB_TEST_PAYLOAD_BIN})
 endif()
 
-# Stage 1 Linux embedded in the boot object (stage1/build.sh output):
-# Image, t8103-j313.dtb and initramfs.cpio.gz. Empty = no Linux.
-set(CRAB_STAGE1_DIR "" CACHE PATH "Directory with the stage 1 Linux payload")
-set(CRAB_LINUX_CMDLINE
-    "console=tty0 loglevel=7 maxcpus=1 pd_ignore_unused clk_ignore_unused fbcon=font:TER16x32 rdinit=/init"
-    CACHE STRING "Kernel command line for stage 1")
-set(CRAB_LINUX_SOURCES)
-if(CRAB_STAGE1_DIR)
-  if(CRAB_TEST_PAYLOAD_MB GREATER 0)
-    message(FATAL_ERROR "CRAB_STAGE1_DIR and CRAB_TEST_PAYLOAD_MB both use the payload section")
-  endif()
-  foreach(f Image t8103-j313.dtb initramfs.cpio.gz)
-    if(NOT EXISTS ${CRAB_STAGE1_DIR}/${f})
-      message(FATAL_ERROR "${CRAB_STAGE1_DIR}/${f} not found: run stage1/build.sh first")
-    endif()
-  endforeach()
-  list(APPEND CRAB_LINUX_SOURCES src/linux_payload.S)
-  set_source_files_properties(src/linux_payload.S PROPERTIES
-    COMPILE_DEFINITIONS "CRAB_LINUX_IMAGE=\"${CRAB_STAGE1_DIR}/Image\";CRAB_LINUX_DTB=\"${CRAB_STAGE1_DIR}/t8103-j313.dtb\";CRAB_LINUX_INITRD=\"${CRAB_STAGE1_DIR}/initramfs.cpio.gz\""
-    OBJECT_DEPENDS "${CRAB_STAGE1_DIR}/Image;${CRAB_STAGE1_DIR}/t8103-j313.dtb;${CRAB_STAGE1_DIR}/initramfs.cpio.gz")
-endif()
-
 # libfdt (dtc v1.8.1), see src/libfdt/README.
 set(CRAB_LIBFDT_SOURCES
   src/libfdt/fdt.c
@@ -162,7 +140,6 @@ add_executable(crab-boot
   src/console.c
   src/dt.c
   src/fb.c
-  src/linux.c
   src/main.c
   src/printf.c
   src/string.c
@@ -172,7 +149,6 @@ add_executable(crab-boot
   ${CRAB_LOGO_C}
   ${CRAB_FACE_SOURCES}
   ${CRAB_TEST_SOURCES}
-  ${CRAB_LINUX_SOURCES}
   ${CRAB_LIBFDT_SOURCES}
 )
 
@@ -189,8 +165,6 @@ target_compile_definitions(crab-boot PRIVATE
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERSION="${CRAB_VERSION}">
   $<$<COMPILE_LANGUAGE:C>:CRAB_VERBOSE=$<BOOL:${CRAB_VERBOSE}>>
   $<$<COMPILE_LANGUAGE:C>:CRAB_TEST_PAYLOAD_MB=${CRAB_TEST_PAYLOAD_MB}>
-  $<$<COMPILE_LANGUAGE:C>:CRAB_LINUX=$<BOOL:${CRAB_STAGE1_DIR}>>
-  $<$<COMPILE_LANGUAGE:C>:CRAB_LINUX_CMDLINE="${CRAB_LINUX_CMDLINE}">
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 

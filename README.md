@@ -10,7 +10,7 @@ The end goal is to take over from iBoot, prepare the hardware and the device tre
 | --------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | **M0**    | Text console on the iBoot framebuffer, dump of `boot_args`, CPU state and ADT root, exception vectors | **Works on the M1** (MacBook Air, macOS 27.3) |
 | M1        | Full ADT dump (tree, `/chosen`, `/cpus`, memory map)                                                  | —                                             |
-| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | **Boots on the M1** (internal SSD not probed yet) |
+| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | —                                             |
 | M3        | SMP (spin-table) and Apple core initialization                                                        | —                                             |
 | M4        | PCIe/Wi-Fi, USB-C                                                                                     | —                                             |
 | M5        | Stage 2 loaded from storage                                                                           | —                                             |
@@ -36,14 +36,6 @@ cmake --preset default                    # configure into build/ (Ninja + aarch
 cmake --build --preset default            # produces build/crab-boot.elf and build/crab-boot.bin
 cmake --build --preset qemu-test          # runs under QEMU, saves build/qemu-*.png
 cmake --build --preset deploy             # copies the image + install script to /Volumes/PaguroBoot
-```
-
-To embed the stage 1 Linux (kernel, device tree and initramfs, built in a container with colima/docker):
-
-```sh
-stage1/build.sh                           # produces build/stage1/{Image,t8103-j313.dtb,initramfs.cpio.gz}
-cmake --preset stage1                     # configure into build-linux/ with CRAB_STAGE1_DIR set
-cmake --build --preset stage1-deploy      # build and copy to /Volumes/PaguroBoot
 ```
 
 The toolchain file (`cmake/toolchain-aarch64-none-elf.cmake`) uses Homebrew's clang and `llvm-objcopy` and calls `ld.lld` directly instead of going through the clang driver. The `compile_commands.json` generated in `build/` is picked up by clangd.
@@ -85,10 +77,7 @@ src/wdt.[ch]      T8103 watchdogs (disabled at entry)
 src/printf.[ch]   minimal vsnprintf
 src/text.[ch]     anti-aliased text from build-time glyph atlases
 src/dt.[ch]       flattened device tree fix-ups for Linux (memory, /chosen, framebuffer)
-src/linux.[ch]    Linux arm64 boot protocol: placement, DT preparation, handoff
-src/linux_payload.S  embedded stage 1 kernel, DTB and initramfs
 src/libfdt/       libfdt from dtc v1.8.1 (BSD-2-Clause)
-stage1/           stage 1 Linux: kernel config, initramfs, container build
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
 tests/qemu/       emulated test with a synthetic iBoot handoff
 tools/png2c.py    PNG to C array for the logo (Python standard library only)

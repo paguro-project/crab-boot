@@ -12,15 +12,6 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64-none-elf.cmake"
-    },
-    {
-      "name": "stage1",
-      "displayName": "crab-boot with the stage 1 Linux embedded",
-      "inherits": "default",
-      "binaryDir": "${sourceDir}/build-linux",
-      "cacheVariables": {
-        "CRAB_STAGE1_DIR": "${sourceDir}/build/stage1"
-      }
     }
   ],
   "buildPresets": [
@@ -38,17 +29,6 @@
     {
       "name": "deploy",
       "configurePreset": "default",
-      "targets": [
-        "deploy"
-      ]
-    },
-    {
-      "name": "stage1",
-      "configurePreset": "stage1"
-    },
-    {
-      "name": "stage1-deploy",
-      "configurePreset": "stage1",
       "targets": [
         "deploy"
       ]

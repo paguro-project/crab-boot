@@ -71,10 +71,9 @@ SECTIONS
 	}
 
 	/*
-	 * Optional payload: the stage 1 Linux (CRAB_STAGE1_DIR) or the size
-	 * test (CRAB_TEST_PAYLOAD_MB). After everything else so code and data
-	 * stay within the +-1 MiB reach of -mcmodel=tiny. Both are padded to
-	 * 16 KiB, so the image stays 16 KiB aligned.
+	 * Optional size test payload (CRAB_TEST_PAYLOAD_MB). After everything
+	 * else so code and data stay within the +-1 MiB reach of
+	 * -mcmodel=tiny. Padded to 16 KiB, so the image stays 16 KiB aligned.
 	 */
 	.payload : ALIGN(16384) {
 		KEEP(*(.payload))
