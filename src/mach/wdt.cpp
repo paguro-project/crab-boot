@@ -4,7 +4,7 @@
  *
  * Sources (mainline Linux):
  *  - address: arch/arm64/boot/dts/apple/t8103.dtsi, watchdog@23d2b0000
- *  - registers: drivers/watchdog/apple_wdt.c. The block holds three
+ *  - registers: drivers/watchdog/appleWdt.c. The block holds three
  *    watchdogs; WD0 "resets the machine to recovery mode", WD1 and WD2
  *    trigger a normal reset. Each one resets the machine when
  *    CTRL.RESET_EN is set and CUR_TIME >= BITE_TIME.
@@ -19,61 +19,70 @@
 #include "printf.h"
 #include "sysreg.h"
 
-#define T8103_WDT_BASE 0x23d2b0000ull
+constexpr u64 t8103WdtBase = 0x23d2b0000ull;
 
-#define WDT_CUR_TIME(n)  (0x10 * (n) + 0x00)
-#define WDT_BITE_TIME(n) (0x10 * (n) + 0x04)
-#define WDT_CTRL(n)      (0x10 * (n) + 0x0c)
+inline constexpr u32 wdtCurTime(u32 n)
+{
+	return 0x10 * n + 0x00;
+}
+inline constexpr u32 wdtBiteTime(u32 n)
+{
+	return 0x10 * n + 0x04;
+}
+inline constexpr u32 wdtCtrl(u32 n)
+{
+	return 0x10 * n + 0x0c;
+}
 
-#define WDT_CTRL_IRQ_EN   (1u << 0)
-#define WDT_CTRL_IRQ_STAT (1u << 1)
-#define WDT_CTRL_RESET_EN (1u << 2)
+[[maybe_unused]] constexpr u32 wdtCtrlIrqEn = (1u << 0);
+[[maybe_unused]] constexpr u32 wdtCtrlIrqStat = (1u << 1);
+constexpr u32 wdtCtrlResetEn = (1u << 2);
 
-#define MIDR_IMPLEMENTER_APPLE 0x61
+constexpr u32 midrImplementerApple = 0x61;
 
 static inline u32 rd32(u64 addr)
 {
-	return *(volatile u32 *)(uintptr_t)addr;
+	return *(volatile u32 *)(uintptrT)addr;
 }
 
 static inline void wr32(u64 addr, u32 v)
 {
-	*(volatile u32 *)(uintptr_t)addr = v;
+	*(volatile u32 *)(uintptrT)addr = v;
 }
 
-static bool is_apple_cpu(void)
+static bool isAppleCpu(void)
 {
-	return ((read_sysreg(MIDR_EL1) >> 24) & 0xff) == MIDR_IMPLEMENTER_APPLE;
+	return ((readSysreg(Sysreg::midrEl1) >> 24) & 0xff) == midrImplementerApple;
 }
 
-void wdt_disable(struct wdt_state *before)
+void wdtDisable(struct wdtState *before)
 {
 	before->touched = false;
-	if (!is_apple_cpu())
+	if (!isAppleCpu())
 		return;
 
-	for (int n = 0; n < WDT_COUNT; n++) {
-		before->cur[n] = rd32(T8103_WDT_BASE + WDT_CUR_TIME(n));
-		before->bite[n] = rd32(T8103_WDT_BASE + WDT_BITE_TIME(n));
-		before->ctrl[n] = rd32(T8103_WDT_BASE + WDT_CTRL(n));
+	for (u32 n = 0; n < wdtCount; n++) {
+		before->cur[n] = rd32(t8103WdtBase + wdtCurTime(n));
+		before->bite[n] = rd32(t8103WdtBase + wdtBiteTime(n));
+		before->ctrl[n] = rd32(t8103WdtBase + wdtCtrl(n));
 	}
-	for (int n = 0; n < WDT_COUNT; n++)
-		wr32(T8103_WDT_BASE + WDT_CTRL(n), 0);
+	for (u32 n = 0; n < wdtCount; n++)
+		wr32(t8103WdtBase + wdtCtrl(n), 0);
 	__asm__ volatile("dsb sy" ::: "memory");
 	before->touched = true;
 }
 
-void wdt_print(const struct wdt_state *before)
+void wdtPrint(const struct wdtState *before)
 {
 	if (!before->touched) {
 		printf("watchdog: not touched (not an Apple CPU)\n");
 		return;
 	}
 	printf("watchdog @ 0x%llx, state left by iBoot (now disabled):\n",
-	       T8103_WDT_BASE);
-	for (int n = 0; n < WDT_COUNT; n++)
+	       t8103WdtBase);
+	for (u32 n = 0; n < wdtCount; n++)
 		printf("  WD%d ctrl 0x%08x (%s) cur 0x%08x bite 0x%08x\n", n,
 		       before->ctrl[n],
-		       before->ctrl[n] & WDT_CTRL_RESET_EN ? "ARMED" : "off",
+		       before->ctrl[n] & wdtCtrlResetEn ? "ARMED" : "off",
 		       before->cur[n], before->bite[n]);
 }

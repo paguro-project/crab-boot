@@ -9,24 +9,24 @@
 
 struct outbuf {
 	char *buf;
-	size_t size;
-	size_t len;
+	sizeT size;
+	sizeT len;
 };
 
-static void out_char(struct outbuf *o, char c)
+static void outChar(struct outbuf *o, char c)
 {
 	if (o->len + 1 < o->size)
 		o->buf[o->len] = c;
 	o->len++;
 }
 
-static void out_pad(struct outbuf *o, char c, int n)
+static void outPad(struct outbuf *o, char c, int n)
 {
 	while (n-- > 0)
-		out_char(o, c);
+		outChar(o, c);
 }
 
-static void out_number(struct outbuf *o, u64 v, unsigned base, bool upper,
+static void outNumber(struct outbuf *o, u64 v, unsigned base, bool upper,
 		       bool negative, int width, bool left, bool zero)
 {
 	const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
@@ -42,24 +42,24 @@ static void out_number(struct outbuf *o, u64 v, unsigned base, bool upper,
 	int pad = width > len ? width - len : 0;
 
 	if (!left && !zero)
-		out_pad(o, ' ', pad);
+		outPad(o, ' ', pad);
 	if (negative)
-		out_char(o, '-');
+		outChar(o, '-');
 	if (!left && zero)
-		out_pad(o, '0', pad);
+		outPad(o, '0', pad);
 	while (n)
-		out_char(o, tmp[--n]);
+		outChar(o, tmp[--n]);
 	if (left)
-		out_pad(o, ' ', pad);
+		outPad(o, ' ', pad);
 }
 
-int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
+int vsnprintf(char *buf, sizeT size, const char *fmt, vaList ap)
 {
 	struct outbuf o = { buf, size, 0 };
 
 	for (; *fmt; fmt++) {
 		if (*fmt != '%') {
-			out_char(&o, *fmt);
+			outChar(&o, *fmt);
 			continue;
 		}
 		fmt++;
@@ -76,7 +76,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
 
 		int width = 0;
 		if (*fmt == '*') {
-			width = va_arg(ap, int);
+			width = __builtin_va_arg(ap, int);
 			if (width < 0) {
 				left = true;
 				width = -width;
@@ -92,7 +92,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
 			fmt++;
 			precision = 0;
 			if (*fmt == '*') {
-				precision = va_arg(ap, int);
+				precision = __builtin_va_arg(ap, int);
 				fmt++;
 			} else {
 				while (*fmt >= '0' && *fmt <= '9')
@@ -100,7 +100,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
 			}
 		}
 
-		int lng = 0; /* 0 = int, 1 = long, 2 = long long / size_t */
+		int lng = 0; /* 0 = int, 1 = long, 2 = long long / sizeT */
 		for (;; fmt++) {
 			if (*fmt == 'l')
 				lng++;
@@ -115,53 +115,53 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
 		switch (*fmt) {
 		case 'd':
 		case 'i': {
-			s64 v = lng ? va_arg(ap, s64) : va_arg(ap, int);
+			s64 v = lng ? __builtin_va_arg(ap, s64) : __builtin_va_arg(ap, int);
 			bool neg = v < 0;
-			out_number(&o, neg ? -(u64)v : (u64)v, 10, false, neg,
+			outNumber(&o, neg ? -(u64)v : (u64)v, 10, false, neg,
 				   width, left, zero);
 			break;
 		}
 		case 'u':
 		case 'x':
 		case 'X': {
-			u64 v = lng ? va_arg(ap, u64) : va_arg(ap, unsigned int);
-			out_number(&o, v, *fmt == 'u' ? 10 : 16, *fmt == 'X',
+			u64 v = lng ? __builtin_va_arg(ap, u64) : __builtin_va_arg(ap, unsigned int);
+			outNumber(&o, v, *fmt == 'u' ? 10 : 16, *fmt == 'X',
 				   false, width, left, zero);
 			break;
 		}
 		case 'p':
-			out_char(&o, '0');
-			out_char(&o, 'x');
-			out_number(&o, (uintptr_t)va_arg(ap, void *), 16, false,
+			outChar(&o, '0');
+			outChar(&o, 'x');
+			outNumber(&o, (uintptrT)__builtin_va_arg(ap, void *), 16, false,
 				   false, width, left, true);
 			break;
 		case 's': {
-			const char *s = va_arg(ap, const char *);
+			const char *s = __builtin_va_arg(ap, const char *);
 			if (!s)
 				s = "(null)";
 			int len = 0;
 			while (s[len] && (precision < 0 || len < precision))
 				len++;
 			if (!left)
-				out_pad(&o, ' ', width - len);
+				outPad(&o, ' ', width - len);
 			for (int i = 0; i < len; i++)
-				out_char(&o, s[i]);
+				outChar(&o, s[i]);
 			if (left)
-				out_pad(&o, ' ', width - len);
+				outPad(&o, ' ', width - len);
 			break;
 		}
 		case 'c':
-			out_char(&o, (char)va_arg(ap, int));
+			outChar(&o, (char)__builtin_va_arg(ap, int));
 			break;
 		case '%':
-			out_char(&o, '%');
+			outChar(&o, '%');
 			break;
 		case '\0':
 			fmt--;
 			break;
 		default:
-			out_char(&o, '%');
-			out_char(&o, *fmt);
+			outChar(&o, '%');
+			outChar(&o, *fmt);
 			break;
 		}
 	}
@@ -171,24 +171,24 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
 	return (int)o.len;
 }
 
-int snprintf(char *buf, size_t size, const char *fmt, ...)
+int snprintf(char *buf, sizeT size, const char *fmt, ...)
 {
-	va_list ap;
+	vaList ap;
 
-	va_start(ap, fmt);
+	__builtin_va_start(ap, fmt);
 	int n = vsnprintf(buf, size, fmt, ap);
-	va_end(ap);
+	__builtin_va_end(ap);
 	return n;
 }
 
 int printf(const char *fmt, ...)
 {
 	char buf[512];
-	va_list ap;
+	vaList ap;
 
-	va_start(ap, fmt);
+	__builtin_va_start(ap, fmt);
 	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-	va_end(ap);
-	console_write(buf);
+	__builtin_va_end(ap);
+	consoleWrite(buf);
 	return n;
 }

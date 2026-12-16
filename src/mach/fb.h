@@ -1,10 +1,9 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-#ifndef CRAB_FB_H
-#define CRAB_FB_H
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
 
 #include "types.h"
 
-struct fb_info {
+struct fbInfo {
 	u64 base;      /* physical address */
 	u32 width;
 	u32 height;
@@ -13,18 +12,17 @@ struct fb_info {
 };
 
 /* Returns false if the framebuffer format is not supported. */
-bool fb_init(const struct fb_info *info);
-bool fb_ready(void);
-u32 fb_width(void);
-u32 fb_height(void);
+bool fbInit(const struct fbInfo *info);
+bool fbReady(void);
+u32 fbWidth(void);
+u32 fbHeight(void);
 
 /* Converts 0xRRGGBB into the native pixel format. */
-u32 fb_color(u32 rgb);
+u32 fbColor(u32 rgb);
 
-void fb_fill(u32 x, u32 y, u32 w, u32 h, u32 color);
+void fbFill(u32 x, u32 y, u32 w, u32 h, u32 color);
 /* Packed RGB888 pixels, row after row. */
-void fb_blit_rgb(u32 x, u32 y, u32 w, u32 h, const u8 *rgb);
+void fbBlitRgb(u32 x, u32 y, u32 w, u32 h, const u8 *rgb);
 /* One pixel, ignored outside the screen. */
-void fb_plot(u32 x, u32 y, u32 color);
+void fbPlot(u32 x, u32 y, u32 color);
 
-#endif

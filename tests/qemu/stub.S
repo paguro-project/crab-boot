@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * QEMU stand-in for the iBoot handoff: enter crab-boot at EL2, MMU off,
- * with x0 = physical address of boot_args. Addresses come from -D flags
+ * with x0 = physical address of bootArgs. Addresses come from -D flags
  * set by run.py.
  */
 	.text

@@ -6,29 +6,29 @@
 
 #include "string.h"
 
-void *memset(void *dst, int c, size_t n)
+void *memset(void *dst, int c, sizeT n)
 {
-	u8 *d = dst;
+	u8 *d = static_cast<u8 *>(dst);
 
 	while (n--)
 		*d++ = (u8)c;
 	return dst;
 }
 
-void *memcpy(void *dst, const void *src, size_t n)
+void *memcpy(void *dst, const void *src, sizeT n)
 {
-	u8 *d = dst;
-	const u8 *s = src;
+	u8 *d = static_cast<u8 *>(dst);
+	const u8 *s = static_cast<const u8 *>(src);
 
 	while (n--)
 		*d++ = *s++;
 	return dst;
 }
 
-void *memmove(void *dst, const void *src, size_t n)
+void *memmove(void *dst, const void *src, sizeT n)
 {
-	u8 *d = dst;
-	const u8 *s = src;
+	u8 *d = static_cast<u8 *>(dst);
+	const u8 *s = static_cast<const u8 *>(src);
 
 	if (d < s) {
 		while (n--)
@@ -42,9 +42,10 @@ void *memmove(void *dst, const void *src, size_t n)
 	return dst;
 }
 
-int memcmp(const void *a, const void *b, size_t n)
+int memcmp(const void *a, const void *b, sizeT n)
 {
-	const u8 *x = a, *y = b;
+	const u8 *x = static_cast<const u8 *>(a), *y =
+	    static_cast<const u8 *>(b);
 
 	for (; n; n--, x++, y++)
 		if (*x != *y)
@@ -52,7 +53,7 @@ int memcmp(const void *a, const void *b, size_t n)
 	return 0;
 }
 
-size_t strlen(const char *s)
+sizeT strlen(const char *s)
 {
 	const char *p = s;
 
@@ -61,9 +62,9 @@ size_t strlen(const char *s)
 	return p - s;
 }
 
-size_t strnlen(const char *s, size_t max)
+sizeT strnlen(const char *s, sizeT max)
 {
-	size_t n = 0;
+	sizeT n = 0;
 
 	while (n < max && s[n])
 		n++;
@@ -79,17 +80,17 @@ int strcmp(const char *a, const char *b)
 	return (u8)*a - (u8)*b;
 }
 
-void *memchr(const void *s, int c, size_t n)
+void *memchr(const void *s, int c, sizeT n)
 {
-	const u8 *p = s;
+	const u8 *p = static_cast<const u8 *>(s);
 
 	for (; n--; p++)
 		if (*p == (u8)c)
 			return (void *)p;
-	return NULL;
+	return nullptr;
 }
 
-bool blob_contains(const u8 *hay, u32 hlen, const char *needle)
+bool blobContains(const u8 *hay, u32 hlen, const char *needle)
 {
 	u32 n = 0;
 	while (needle[n])
@@ -108,7 +109,7 @@ bool blob_contains(const u8 *hay, u32 hlen, const char *needle)
 
 char *strrchr(const char *s, int c)
 {
-	const char *last = NULL;
+	const char *last = nullptr;
 
 	do {
 		if (*s == (char)c)

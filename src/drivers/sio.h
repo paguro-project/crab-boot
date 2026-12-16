@@ -1,6 +1,5 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-#ifndef CRAB_SIO_H
-#define CRAB_SIO_H
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
 
 #include "adt.h"
 #include "types.h"
@@ -17,29 +16,28 @@
  * EP[7:0] TAG[12:8] TYPE[23:16] PARAM[31:24] DATA[63:32].
  */
 
-struct sio_msg {
+struct sioMsg {
 	u64 msg0;
 	u32 msg1;
 };
 
-struct sio_dev {
-	u64 cpu_base; /* ADT reg[0] of the "sio" node */
-	u64 mbox;     /* cpu_base + 0x8000 */
+struct sioDev {
+	u64 cpuBase; /* ADT reg[0] of the "sio" node */
+	u64 mbox;     /* cpuBase + 0x8000 */
 };
 
 /* Fills `s` from the "sio" ADT node; false when absent or reg-less. */
-bool sio_init(struct sio_dev *s, const struct adt *adt);
+bool sioInit(struct sioDev *s, const struct adt *adt);
 
 /* Builds the SIO message word from its fields. */
-struct sio_msg sio_msg(u8 ep, u8 tag, u8 type, u8 param, u64 data);
+struct sioMsg sioMakeMsg(u8 ep, u8 tag, u8 type, u8 param, u64 data);
 
-/* Sets the coprocessor START bit (asc_cpu_start). */
-bool sio_cpu_start(struct sio_dev *s);
+/* Sets the coprocessor START bit (ascCpuStart). */
+bool sioCpuStart(struct sioDev *s);
 
 /* Sends one message, waiting up to 200 ms for a free A2I slot. */
-bool sio_send(struct sio_dev *s, struct sio_msg msg);
+bool sioSend(struct sioDev *s, struct sioMsg msg);
 
-/* Pops one message; false on timeout_ms without an I2A message. */
-bool sio_recv(struct sio_dev *s, struct sio_msg *msg, u32 timeout_ms);
+/* Pops one message; false on timeoutMs without an I2A message. */
+bool sioRecv(struct sioDev *s, struct sioMsg *msg, u32 timeoutMs);
 
-#endif

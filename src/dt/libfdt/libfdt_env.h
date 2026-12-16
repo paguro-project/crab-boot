@@ -8,14 +8,37 @@
  * values one byte at a time (safe with the MMU off and -mstrict-align).
  */
 
-#include "types.h"
-#include "string.h"
+/* Self-contained on purpose: the vendored libfdt translation units stay
+ * plain C and must not see the C++-only crab-boot headers. The freestanding
+ * declarations match src/core/string.h (sizeT is unsigned long on both). */
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+typedef int int32_t;
+/* libfdt.h itself refers to size_t and uintptr_t. */
+typedef unsigned long size_t;
+typedef unsigned long uintptr_t;
 
-typedef u8 uint8_t;
-typedef u16 uint16_t;
-typedef u32 uint32_t;
-typedef u64 uint64_t;
-typedef s32 int32_t;
+/* Freestanding: no <stdbool.h> or <stddef.h> to lean on. The C++ path
+ * (dt.cpp includes libfdt.h) gets the language's own bool/nullptr. */
+#ifdef __cplusplus
+#define NULL nullptr
+#else
+#define NULL ((void *)0)
+typedef _Bool bool;
+#define true 1
+#define false 0
+#endif
+
+void *memcpy(void *dst, const void *src, unsigned long n);
+void *memset(void *dst, int c, unsigned long n);
+void *memmove(void *dst, const void *src, unsigned long n);
+int memcmp(const void *a, const void *b, unsigned long n);
+void *memchr(const void *s, int c, unsigned long n);
+unsigned long strlen(const char *s);
+unsigned long strnlen(const char *s, unsigned long max);
+char *strrchr(const char *s, int c);
 
 #define INT_MAX   0x7fffffff
 #define INT32_MAX 0x7fffffff

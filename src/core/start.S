@@ -5,7 +5,7 @@
  * iBoot jumps here on the boot CPU with:
  *   - the MMU off (XNU's start.s builds its own V=P tables, so it is
  *     entered with translation disabled),
- *   - x0 = physical address of struct boot_args,
+ *   - x0 = physical address of struct bootArgs,
  *   - the CPU in EL2 (M1 has no EL3, see XNU pexpert/arm64/H13.h).
  *
  * The image is linked at address 0 as a position-independent executable
@@ -18,29 +18,29 @@
  * be naturally aligned (the C code is built with -mstrict-align).
  */
 
-#define R_AARCH64_RELATIVE	1027
-#define EXC_FRAME_SIZE		(36 * 8)
+#define rAarch64Relative	1027
+#define excFrameSize		(36 * 8)
 
 	.section .text.entry, "ax"
 	.globl	_start
 _start:
 	msr	daifset, #0xf
-	mov	x19, x0				/* x19 = boot_args (PA) */
+	mov	x19, x0				/* x19 = bootArgs (PA) */
 	adr	x20, _start			/* x20 = load base */
 
 	mov	x0, #0				/* checkpoint 0: entered */
 	mov	x1, x19
-	bl	fb_mark
+	bl	fbMark
 
-	/* Apply R_AARCH64_RELATIVE relocations (link base is 0). */
+	/* Apply rAarch64Relative relocations (link base is 0). */
 	adr	x1, __rela_start
 	adr	x2, __rela_end
 1:	cmp	x1, x2
 	b.hs	2f
-	ldp	x3, x4, [x1], #16		/* r_offset, r_info */
-	ldr	x5, [x1], #8			/* r_addend */
+	ldp	x3, x4, [x1], #16		/* rOffset, rInfo */
+	ldr	x5, [x1], #8			/* rAddend */
 	and	x4, x4, #0xffffffff
-	cmp	x4, #R_AARCH64_RELATIVE
+	cmp	x4, #rAarch64Relative
 	b.ne	.Lhang				/* no console yet: just stop */
 	add	x5, x5, x20
 	str	x5, [x20, x3]
@@ -48,7 +48,7 @@ _start:
 2:
 	mov	x0, #1				/* checkpoint 1: relocated */
 	mov	x1, x19
-	bl	fb_mark
+	bl	fbMark
 
 	/* Clear .bss (it is zero in the file, but be safe on re-entry). */
 	adr	x1, __bss_start
@@ -62,7 +62,7 @@ _start:
 	mov	sp, x1
 
 	/* Install exception vectors for the current EL. */
-	adr	x2, exception_vectors
+	adr	x2, exceptionVectors
 	mrs	x1, CurrentEL
 	ubfx	x1, x1, #2, #2
 	cmp	x1, #2
@@ -74,32 +74,32 @@ _start:
 
 	mov	x0, #2				/* checkpoint 2: stack + vectors */
 	mov	x1, x19
-	bl	fb_mark
+	bl	fbMark
 
 	mov	x0, x19
 	mov	x1, x20
-	bl	crab_main
+	bl	crabMain
 
 .Lhang:
 	wfe
 	b	.Lhang
 
 /*
- * void fb_mark(u64 index, const struct boot_args *ba)
+ * void fbMark(u64 index, const struct bootArgs *ba)
  *
  * Boot progress marker usable before any C code runs: paints a 48x48
  * white square at x = index * 64 px, top of the screen, straight into the
- * framebuffer iBoot left running (boot_args.Video, offsets from boot_args.h:
- * base @ 40, row_bytes @ 56). All-ones is white in both the 30-bit
+ * framebuffer iBoot left running (bootArgs.Video, offsets from bootArgs.h:
+ * base @ 40, rowBytes @ 56). All-ones is white in both the 30-bit
  * (x2r10g10b10) and 32-bit formats. Uses only x0-x8, no stack.
  */
-	.globl	fb_mark
-fb_mark:
+	.globl	fbMark
+fbMark:
 	cbz	x1, 9f
 	ldr	x2, [x1, #40]			/* video.base */
 	and	x2, x2, #~3			/* low 2 bits are flags */
 	cbz	x2, 9f
-	ldr	x3, [x1, #56]			/* video.row_bytes */
+	ldr	x3, [x1, #56]			/* video.rowBytes */
 	mov	x4, #(64 * 4)
 	madd	x2, x0, x4, x2
 	mov	x5, #48				/* rows */
@@ -120,7 +120,7 @@ fb_mark:
  */
 .macro VECTOR type
 	.balign	0x80
-	sub	sp, sp, #EXC_FRAME_SIZE
+	sub	sp, sp, #excFrameSize
 	stp	x0, x1, [sp, #(0 * 8)]
 	stp	x2, x3, [sp, #(2 * 8)]
 	stp	x4, x5, [sp, #(4 * 8)]
@@ -139,13 +139,13 @@ fb_mark:
 	str	x30, [sp, #(30 * 8)]
 	mov	x0, #\type
 	mov	x1, sp
-	b	exception_common
+	b	exceptionCommon
 .endm
 
 	.text
 	.balign	0x800
-	.globl	exception_vectors
-exception_vectors:
+	.globl	exceptionVectors
+exceptionVectors:
 	VECTOR 0	/* current EL, SP0: sync */
 	VECTOR 1	/* current EL, SP0: IRQ */
 	VECTOR 2	/* current EL, SP0: FIQ */
@@ -163,6 +163,6 @@ exception_vectors:
 	VECTOR 14	/* lower EL, AArch32: FIQ */
 	VECTOR 15	/* lower EL, AArch32: SError */
 
-exception_common:
-	bl	crab_exception
+exceptionCommon:
+	bl	crabException
 	b	.Lhang

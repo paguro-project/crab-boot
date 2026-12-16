@@ -1,16 +1,15 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-#ifndef CRAB_WDT_H
-#define CRAB_WDT_H
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
 
 #include "types.h"
 
-#define WDT_COUNT 3
+constexpr u32 wdtCount = 3;
 
-struct wdt_state {
+struct wdtState {
 	bool touched;          /* false if the block was not accessed */
-	u32 cur[WDT_COUNT];
-	u32 bite[WDT_COUNT];
-	u32 ctrl[WDT_COUNT];
+	u32 cur[wdtCount];
+	u32 bite[wdtCount];
+	u32 ctrl[wdtCount];
 };
 
 /*
@@ -18,7 +17,6 @@ struct wdt_state {
  * state in *before. Only acts on Apple CPUs (it would fault elsewhere,
  * e.g. under QEMU).
  */
-void wdt_disable(struct wdt_state *before);
-void wdt_print(const struct wdt_state *before);
+void wdtDisable(struct wdtState *before);
+void wdtPrint(const struct wdtState *before);
 
-#endif

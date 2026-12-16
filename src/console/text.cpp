@@ -11,16 +11,16 @@
 #include "text.h"
 #include "fb.h"
 
-void ink_init(struct ink *ink, u32 fg_rgb, u32 bg_rgb)
+void inkInit(struct ink *ink, u32 fgRgb, u32 bgRgb)
 {
-	u32 fr = (fg_rgb >> 16) & 0xff, fg = (fg_rgb >> 8) & 0xff, fbl = fg_rgb & 0xff;
-	u32 br = (bg_rgb >> 16) & 0xff, bg = (bg_rgb >> 8) & 0xff, bb = bg_rgb & 0xff;
+	u32 fr = (fgRgb >> 16) & 0xff, fg = (fgRgb >> 8) & 0xff, fbl = fgRgb & 0xff;
+	u32 br = (bgRgb >> 16) & 0xff, bg = (bgRgb >> 8) & 0xff, bb = bgRgb & 0xff;
 
 	for (u32 a = 0; a < 256; a++) {
 		u32 r = (fr * a + br * (255 - a) + 127) / 255;
 		u32 g = (fg * a + bg * (255 - a) + 127) / 255;
 		u32 b = (fbl * a + bb * (255 - a) + 127) / 255;
-		ink->level[a] = fb_color(r << 16 | g << 8 | b);
+		ink->level[a] = fbColor(r << 16 | g << 8 | b);
 	}
 	ink->bg = ink->level[0];
 }
@@ -32,12 +32,12 @@ static const struct glyph *lookup(const struct face *f, char c)
 	if (i < f->first || i >= f->first + f->count)
 		i = '?';
 	if (i < f->first || i >= f->first + f->count)
-		return NULL;
+		return nullptr;
 	return &f->glyphs[i - f->first];
 }
 
 /* Draws one glyph with its origin (pen, baseline), clipped to a box. */
-static void draw_glyph(const struct face *f, const struct glyph *g, s32 pen,
+static void drawGlyph(const struct face *f, const struct glyph *g, s32 pen,
 		       s32 baseline, const struct ink *ink, s32 cx0, s32 cy0,
 		       s32 cx1, s32 cy1)
 {
@@ -53,12 +53,12 @@ static void draw_glyph(const struct face *f, const struct glyph *g, s32 pen,
 			s32 x = x0 + i;
 			u8 a = bits[j * g->w + i];
 			if (a && x >= cx0 && x < cx1)
-				fb_plot((u32)x, (u32)y, ink->level[a]);
+				fbPlot((u32)x, (u32)y, ink->level[a]);
 		}
 	}
 }
 
-u32 text_width(const struct face *f, const char *s)
+u32 textWidth(const struct face *f, const char *s)
 {
 	u32 pen = 0;
 
@@ -70,7 +70,7 @@ u32 text_width(const struct face *f, const char *s)
 	return (pen + 32) / 64;
 }
 
-u32 text_draw(const struct face *f, u32 x, u32 y, const char *s,
+u32 textDraw(const struct face *f, u32 x, u32 y, const char *s,
 	      const struct ink *ink)
 {
 	u32 pen = x * 64;
@@ -81,21 +81,21 @@ u32 text_draw(const struct face *f, u32 x, u32 y, const char *s,
 		if (!g)
 			continue;
 		if (g->w)
-			draw_glyph(f, g, (s32)((pen + 32) / 64), baseline, ink, 0,
-				   0, (s32)fb_width(), (s32)fb_height());
+			drawGlyph(f, g, (s32)((pen + 32) / 64), baseline, ink, 0,
+				   0, (s32)fbWidth(), (s32)fbHeight());
 		pen += g->advance;
 	}
 	return (pen + 32) / 64 - x;
 }
 
-void text_cell(const struct face *f, u32 x, u32 y, char c,
+void textCell(const struct face *f, u32 x, u32 y, char c,
 	       const struct ink *ink)
 {
-	u32 w = f->cell_width, h = f->line_height;
+	u32 w = f->cellWidth, h = f->lineHeight;
 	const struct glyph *g = lookup(f, c);
 
-	fb_fill(x, y, w, h, ink->bg);
+	fbFill(x, y, w, h, ink->bg);
 	if (g && g->w)
-		draw_glyph(f, g, (s32)x, (s32)(y + f->ascent), ink, (s32)x,
+		drawGlyph(f, g, (s32)x, (s32)(y + f->ascent), ink, (s32)x,
 			   (s32)y, (s32)(x + w), (s32)(y + h));
 }

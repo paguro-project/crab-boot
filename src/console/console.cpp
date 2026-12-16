@@ -13,61 +13,61 @@
 #include "fb.h"
 #include "text.h"
 
-#define MAX_COLS 256
-#define MAX_ROWS 128
+constexpr u32 maxCols = 256;
+constexpr u32 maxRows = 128;
 
 static struct {
 	const struct face *face;
 	u32 cols, rows;
 	u32 cx, cy;
 	struct ink ink;
-	bool colors_set;
+	bool colorsSet;
 	bool ready;
-	char cells[MAX_ROWS][MAX_COLS];
+	char cells[maxRows][maxCols];
 } con;
 
-bool console_ready(void)
+bool consoleReady(void)
 {
 	return con.ready;
 }
 
-void console_set_colors(u32 fg_rgb, u32 bg_rgb)
+void consoleSetColors(u32 fgRgb, u32 bgRgb)
 {
-	ink_init(&con.ink, fg_rgb, bg_rgb);
-	con.colors_set = true;
+	inkInit(&con.ink, fgRgb, bgRgb);
+	con.colorsSet = true;
 }
 
-bool console_init(void)
+bool consoleInit(void)
 {
-	if (!fb_ready())
+	if (!fbReady())
 		return false;
 
-	con.face = &face_mono;
-	if (!con.face->cell_width || !con.face->line_height)
+	con.face = &faceMono;
+	if (!con.face->cellWidth || !con.face->lineHeight)
 		return false;
-	con.cols = fb_width() / con.face->cell_width;
-	con.rows = fb_height() / con.face->line_height;
-	if (con.cols > MAX_COLS)
-		con.cols = MAX_COLS;
-	if (con.rows > MAX_ROWS)
-		con.rows = MAX_ROWS;
-	if (!con.colors_set)
-		console_set_colors(0xffffff, 0x000000);
+	con.cols = fbWidth() / con.face->cellWidth;
+	con.rows = fbHeight() / con.face->lineHeight;
+	if (con.cols > maxCols)
+		con.cols = maxCols;
+	if (con.rows > maxRows)
+		con.rows = maxRows;
+	if (!con.colorsSet)
+		consoleSetColors(0xffffff, 0x000000);
 	con.ready = con.cols && con.rows;
 	return con.ready;
 }
 
-static void draw_cell(u32 col, u32 row)
+static void drawCell(u32 col, u32 row)
 {
-	text_cell(con.face, col * con.face->cell_width,
-		  row * con.face->line_height, con.cells[row][col], &con.ink);
+	textCell(con.face, col * con.face->cellWidth,
+		  row * con.face->lineHeight, con.cells[row][col], &con.ink);
 }
 
-void console_clear(void)
+void consoleClear(void)
 {
 	if (!con.ready)
 		return;
-	fb_fill(0, 0, fb_width(), fb_height(), con.ink.bg);
+	fbFill(0, 0, fbWidth(), fbHeight(), con.ink.bg);
 	for (u32 r = 0; r < con.rows; r++)
 		for (u32 c = 0; c < con.cols; c++)
 			con.cells[r][c] = ' ';
@@ -82,7 +82,7 @@ static void scroll(void)
 			char next = r + 1 < con.rows ? con.cells[r + 1][c] : ' ';
 			if (con.cells[r][c] != next) {
 				con.cells[r][c] = next;
-				draw_cell(c, r);
+				drawCell(c, r);
 			}
 		}
 	}
@@ -97,7 +97,7 @@ static void newline(void)
 		scroll();
 }
 
-void console_putc(char c)
+void consolePutc(char c)
 {
 	if (!con.ready)
 		return;
@@ -111,19 +111,19 @@ void console_putc(char c)
 		return;
 	case '\t':
 		do
-			console_putc(' ');
+			consolePutc(' ');
 		while (con.cx % 8);
 		return;
 	}
 
 	con.cells[con.cy][con.cx] = c;
-	draw_cell(con.cx, con.cy);
+	drawCell(con.cx, con.cy);
 	if (++con.cx >= con.cols)
 		newline();
 }
 
-void console_write(const char *s)
+void consoleWrite(const char *s)
 {
 	while (*s)
-		console_putc(*s++);
+		consolePutc(*s++);
 }

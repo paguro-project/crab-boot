@@ -18,13 +18,17 @@ docker run --rm -v "$ROOT":/crab:ro -v "$DTB":/in/t8103-j313.dtb:ro \
     debian:trixie sh -euc '
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends \
-        gcc libc-dev device-tree-compiler >/dev/null
+        gcc g++ libc-dev device-tree-compiler >/dev/null
     mkdir -p /tmp/env && cp /crab/tests/host/libfdt_env_host.h /tmp/env/libfdt_env.h
-    gcc -O1 -Wall -I/tmp/env -I/crab/src/dt -I/crab/src/dt/libfdt \
-        /crab/tests/host/dt_test.c /crab/src/dt/dt.c \
-        /crab/src/dt/libfdt/fdt.c /crab/src/dt/libfdt/fdt_ro.c \
+    # C++23 for crab-boot's own code, plain C for the vendored libfdt.
+    g++ -O1 -Wall -std=c++23 -I/tmp/env -I/crab/src/dt -I/crab/src/dt/libfdt \
+        -c /crab/tests/host/dt_test.cpp /crab/src/dt/dt.cpp
+    gcc -O1 -Wall -I/tmp/env -I/crab/src/dt/libfdt \
+        -c /crab/src/dt/libfdt/fdt.c /crab/src/dt/libfdt/fdt_ro.c \
         /crab/src/dt/libfdt/fdt_rw.c /crab/src/dt/libfdt/fdt_strerror.c \
-        /crab/src/dt/libfdt/fdt_wip.c -o /tmp/dt_test
+        /crab/src/dt/libfdt/fdt_wip.c
+    g++ -o /tmp/dt_test dt_test.o dt.o fdt.o fdt_ro.o fdt_rw.o \
+        fdt_strerror.o fdt_wip.o
     /tmp/dt_test /in/t8103-j313.dtb /tmp/dt-test.dtb
     dtc -q -I dtb -O dts /tmp/dt-test.dtb > /tmp/dt-test.dts
     echo "== /memreserve/"; grep memreserve /tmp/dt-test.dts

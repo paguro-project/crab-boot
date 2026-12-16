@@ -10,7 +10,7 @@ if(NOT CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-aarch64-none-elf.cmake)
 endif()
 
-project(crab-boot LANGUAGES C ASM)
+project(crab-boot LANGUAGES C ASM CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -51,11 +51,11 @@ set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/core/linker.ld)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # The logo is converted to RGB888 by a standard-library-only script.
-set(CRAB_LOGO_C ${CMAKE_BINARY_DIR}/generated/logo.c)
+set(CRAB_LOGO_SRC ${CMAKE_BINARY_DIR}/generated/logo.cpp)
 add_custom_command(
-  OUTPUT ${CRAB_LOGO_C}
+  OUTPUT ${CRAB_LOGO_SRC}
   COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py
-          --bg ${CRAB_UI_BG} --name logo ${CRAB_LOGO} ${CRAB_LOGO_C}
+          --bg ${CRAB_UI_BG} --name logo ${CRAB_LOGO} ${CRAB_LOGO_SRC}
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py ${CRAB_LOGO}
   COMMENT "Converting the boot logo"
   VERBATIM
@@ -77,9 +77,9 @@ add_custom_command(
 set(CRAB_FONT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts)
 set(CRAB_FACES
   # name       font file             px  characters ("" = printable ASCII)
-  "face_title|FiraSans-Medium.ttf|72|abcdefghijklmnopqrstuvwxyz-"
-  "face_text|FiraSans-Regular.ttf|30|"
-  "face_mono|FiraCode-Regular.ttf|26|"
+  "faceTitle|FiraSans-Medium.ttf|72|abcdefghijklmnopqrstuvwxyz-"
+  "faceText|FiraSans-Regular.ttf|30|"
+  "faceMono|FiraCode-Regular.ttf|26|"
 )
 set(CRAB_FACE_SOURCES)
 foreach(spec IN LISTS CRAB_FACES)
@@ -92,7 +92,7 @@ foreach(spec IN LISTS CRAB_FACES)
   if(face_chars)
     list(APPEND face_args --chars ${face_chars})
   endif()
-  set(face_c ${CMAKE_BINARY_DIR}/generated/${face_name}.c)
+  set(face_c ${CMAKE_BINARY_DIR}/generated/${face_name}.cpp)
   add_custom_command(
     OUTPUT ${face_c}
     COMMAND ${CRAB_FONTGEN} ${face_args} ${face_c}
@@ -135,32 +135,37 @@ set(CRAB_LIBFDT_SOURCES
 set_source_files_properties(${CRAB_LIBFDT_SOURCES} PROPERTIES
   COMPILE_OPTIONS "-Wno-sign-compare;-Wno-unused-parameter;-Wno-missing-field-initializers")
 
+# The generated logo/face TUs are data-only: their symbols are referenced
+# from other translation units, which -Wunused-const-variable cannot see.
+set_source_files_properties(${CRAB_LOGO_SRC} ${CRAB_FACE_SOURCES} PROPERTIES
+  COMPILE_OPTIONS "-Wno-unused-const-variable")
+
 add_executable(crab-boot
   # core: entry, relocation, boot flow, utilities
   src/core/start.S
-  src/core/main.c
-  src/core/printf.c
-  src/core/string.c
+  src/core/main.cpp
+  src/core/printf.cpp
+  src/core/string.cpp
   # mach: Apple Silicon machine layer
-  src/mach/adt.c
-  src/mach/fb.c
-  src/mach/wdt.c
+  src/mach/adt.cpp
+  src/mach/fb.cpp
+  src/mach/wdt.cpp
   # console and boot screen
-  src/console/console.c
-  src/console/text.c
-  src/ui/ui.c
+  src/console/console.cpp
+  src/console/text.cpp
+  src/ui/ui.cpp
   # dt: device tree fix-ups
-  src/dt/dt.c
+  src/dt/dt.cpp
   ${CRAB_LIBFDT_SOURCES}
   # drivers: internal input stack (SPI HID over SIO)
-  src/drivers/dart.c
-  src/drivers/sio.c
-  src/drivers/spi_hid.c
-  src/drivers/hid.c
-  src/drivers/input.c
-  src/drivers/keymap.c
+  src/drivers/dart.cpp
+  src/drivers/sio.cpp
+  src/drivers/spiHid.cpp
+  src/drivers/hid.cpp
+  src/drivers/input.cpp
+  src/drivers/keymap.cpp
   # generated: logo and font atlases
-  ${CRAB_LOGO_C}
+  ${CRAB_LOGO_SRC}
   ${CRAB_FACE_SOURCES}
   # optional: size-test payload
   ${CRAB_TEST_SOURCES}
@@ -168,6 +173,8 @@ add_executable(crab-boot
 
 set_target_properties(crab-boot PROPERTIES
   SUFFIX .elf
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
   C_STANDARD 11
   C_EXTENSIONS ON
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
@@ -184,9 +191,9 @@ target_include_directories(crab-boot PRIVATE
   src/drivers
 )
 target_compile_definitions(crab-boot PRIVATE
-  $<$<COMPILE_LANGUAGE:C>:CRAB_VERSION="${CRAB_VERSION}">
-  $<$<COMPILE_LANGUAGE:C>:CRAB_VERBOSE=$<BOOL:${CRAB_VERBOSE}>>
-  $<$<COMPILE_LANGUAGE:C>:CRAB_TEST_PAYLOAD_MB=${CRAB_TEST_PAYLOAD_MB}>
+  $<$<COMPILE_LANGUAGE:CXX>:crabVersion="${CRAB_VERSION}">
+  $<$<COMPILE_LANGUAGE:CXX>:crabVerbose=$<BOOL:${CRAB_VERBOSE}>>
+  $<$<COMPILE_LANGUAGE:CXX>:crabTestPayloadMb=${CRAB_TEST_PAYLOAD_MB}>
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 
@@ -200,14 +207,20 @@ target_compile_options(crab-boot PRIVATE
   -fPIE
 )
 
-target_compile_options(crab-boot PRIVATE $<$<COMPILE_LANGUAGE:C>:
+target_compile_options(crab-boot PRIVATE $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:
   -O2 -g
   -Wall -Wextra -Werror -Wno-unused-parameter
   -ffreestanding -fno-builtin -nostdinc -nostdlib
-  -fno-stack-protector -fno-common -fno-plt
+  -fno-stack-protector -fno-plt
   -mcmodel=tiny
   -fno-unwind-tables -fno-asynchronous-unwind-tables
   -ffunction-sections -fdata-sections
+>)
+
+# C++ only: freestanding without exceptions/RTTI. The vendored libfdt
+# stays plain C and links against the C-linkage runtime in src/core.
+target_compile_options(crab-boot PRIVATE $<$<COMPILE_LANGUAGE:CXX>:
+  -fno-exceptions -fno-rtti
 >)
 
 # Passed straight to ld.lld (see CMAKE_C_LINK_EXECUTABLE in the toolchain).

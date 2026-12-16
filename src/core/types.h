@@ -1,33 +1,32 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-#ifndef CRAB_TYPES_H
-#define CRAB_TYPES_H
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
 
-typedef unsigned char u8;
-typedef unsigned short u16;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-typedef signed char s8;
-typedef short s16;
-typedef int s32;
-typedef long long s64;
+using u8 = unsigned char;
+using u16 = unsigned short;
+using u32 = unsigned int;
+using u64 = unsigned long long;
+using s8 = signed char;
+using s16 = short;
+using s32 = int;
+using s64 = long long;
 
-typedef unsigned long size_t;
-typedef long ssize_t;
-typedef unsigned long uintptr_t;
+using sizeT = unsigned long;
+using ssizeT = long;
+using uintptrT = unsigned long;
 
-typedef _Bool bool;
-#define true 1
-#define false 0
+constexpr u64 bit(u32 n)
+{
+	return 1ull << n;
+}
 
-#define NULL ((void *)0)
+template <typename T, unsigned long N>
+constexpr unsigned long arraySize(const T (&)[N])
+{
+	return N;
+}
 
-#define offsetof(type, member) __builtin_offsetof(type, member)
-#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#define BIT(n) (1ull << (n))
-#define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((__typeof__(x))(a) - 1))
-
-#define __noreturn __attribute__((noreturn))
-#define __packed __attribute__((packed))
-#define __printf(a, b) __attribute__((format(printf, a, b)))
-
-#endif
+template <typename T, typename U>
+constexpr T alignUp(T x, U a)
+{
+	return (x + a - 1) & ~(static_cast<T>(a) - 1);
+}

@@ -1,6 +1,5 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-#ifndef CRAB_DART_H
-#define CRAB_DART_H
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
 
 #include "adt.h"
 
@@ -10,7 +9,7 @@
  * With the MMU off and static buffers, making IOVA == PA means no page
  * tables are programmed at all (docs-untracked/INPUT-DRIVERS.md §3.5).
  * Register offsets and the bypass bits follow hardware observation
- * (DART_T8110_PROTECT 0x200, DART_T8110_TCR_OFF 0x1000, BYPASS_DART
+ * (dartT8110Protect 0x200, dartT8110TcrOff 0x1000, BYPASS_DART
  * BIT(1), BYPASS_DAPF BIT(2), TRANSLATE_ENABLE BIT(0)).
  */
 
@@ -19,6 +18,5 @@
  * the node is absent or its TTBR/TCR block is locked (protect bit set),
  * which would mean iBoot owns the translation.
  */
-bool dart_bypass_by_name(const struct adt *adt, const char *name);
+bool dartBypassByName(const struct adt *adt, const char *name);
 
-#endif

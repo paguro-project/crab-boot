@@ -1,6 +1,5 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-#ifndef CRAB_TEXT_H
-#define CRAB_TEXT_H
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
 
 #include "types.h"
 
@@ -18,17 +17,17 @@ struct glyph {
 };
 
 struct face {
-	u16 ascent, descent, line_height;
-	u16 cell_width; /* advance of "M", rounded: the cell of monospaced faces */
+	u16 ascent, descent, lineHeight;
+	u16 cellWidth; /* advance of "M", rounded: the cell of monospaced faces */
 	u16 first, count;
 	const struct glyph *glyphs;
 	const u8 *bits;
 };
 
 /* Generated faces (see CMakeLists.txt). */
-extern const struct face face_title;   /* Fira Sans Medium, boot screen title */
-extern const struct face face_text;    /* Fira Sans Regular, boot screen text */
-extern const struct face face_mono;    /* Fira Code Regular, console */
+extern const struct face faceTitle;   /* Fira Sans Medium, boot screen title */
+extern const struct face faceText;    /* Fira Sans Regular, boot screen text */
+extern const struct face faceMono;    /* Fira Code Regular, console */
 
 /* Foreground colors blended over a known background, per coverage level. */
 struct ink {
@@ -36,22 +35,21 @@ struct ink {
 	u32 level[256];
 };
 
-void ink_init(struct ink *ink, u32 fg_rgb, u32 bg_rgb);
+void inkInit(struct ink *ink, u32 fgRgb, u32 bgRgb);
 
 /*
  * Draws `s` with the top of its line box at y. Pixels of the glyph boxes
  * that have no coverage are not written: the area must already hold the
  * background color. Returns the width in pixels.
  */
-u32 text_draw(const struct face *f, u32 x, u32 y, const char *s,
+u32 textDraw(const struct face *f, u32 x, u32 y, const char *s,
 	      const struct ink *ink);
-u32 text_width(const struct face *f, const char *s);
+u32 textWidth(const struct face *f, const char *s);
 
 /*
  * Monospaced cell for the console: fills the cell with the background and
  * draws `c` clipped to it.
  */
-void text_cell(const struct face *f, u32 x, u32 y, char c,
+void textCell(const struct face *f, u32 x, u32 y, char c,
 	       const struct ink *ink);
 
-#endif
