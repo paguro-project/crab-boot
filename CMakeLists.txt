@@ -152,6 +152,13 @@ add_executable(crab-boot
   # dt: device tree fix-ups
   src/dt/dt.c
   ${CRAB_LIBFDT_SOURCES}
+  # drivers: internal input stack (SPI HID over SIO)
+  src/drivers/dart.c
+  src/drivers/sio.c
+  src/drivers/spi_hid.c
+  src/drivers/hid.c
+  src/drivers/input.c
+  src/drivers/keymap.c
   # generated: logo and font atlases
   ${CRAB_LOGO_C}
   ${CRAB_FACE_SOURCES}

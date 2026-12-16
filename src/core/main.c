@@ -11,7 +11,10 @@
 #include "boot_args.h"
 #include "console.h"
 #include "fb.h"
+#include "hid.h"
+#include "input.h"
 #include "printf.h"
+#include "string.h"
 #include "sysreg.h"
 #include "ui.h"
 #include "wdt.h"
@@ -196,24 +199,6 @@ static u64 reg_first(const struct adt_prop *reg)
 	return v;
 }
 
-/* True if the blob contains `needle` as a plain byte substring. */
-static bool blob_has(const u8 *v, u32 len, const char *needle)
-{
-	u32 n = 0;
-	while (needle[n])
-		n++;
-	if (len < n)
-		return false;
-	for (u32 i = 0; i + n <= len; i++) {
-		u32 k = 0;
-		while (k < n && v[i + k] == (u8)needle[k])
-			k++;
-		if (k == n)
-			return true;
-	}
-	return false;
-}
-
 /*
  * Nodes the input and storage plans care about (docs-untracked/
  * INPUT-DRIVERS.md §2 and §6, USB-SUPPORT.md §1 and §4). The summary at
@@ -252,10 +237,11 @@ static void probe_node(const struct adt *adt, const struct adt_node_hdr *node)
 	for (u32 i = 0; i < ARRAY_SIZE(g_probes); i++) {
 		if (g_probes[i].found)
 			continue;
-		bool hit = (name && blob_has(name->value, name->length,
-					     g_probes[i].needle)) ||
-			   (compat && blob_has(compat->value, compat->length,
-					       g_probes[i].needle));
+		bool hit = (name && blob_contains(name->value, name->length,
+						  g_probes[i].needle)) ||
+			   (compat && blob_contains(compat->value,
+						    compat->length,
+						    g_probes[i].needle));
 		if (hit) {
 			g_probes[i].found = true;
 			g_probes[i].reg = reg_first(adt_get_prop(adt, node, "reg"));
@@ -389,6 +375,62 @@ static void payload_test(struct payload_result *r, bool show_progress)
 }
 #endif
 
+static bool hid_verbose_report(u8 dev, const u8 *data, u32 len, void *ctx)
+{
+	(void)ctx;
+	printf("report dev=0x%02x len=%u:", dev, len);
+	for (u32 i = 0; i < len && i < 16; i++)
+		printf(" %02x", data[i]);
+	printf("\n");
+	return hid_report_default(dev, data, len, ctx);
+}
+
+/*
+ * Phases P1/P2 first light (docs-untracked/INPUT-DRIVERS.md §4.4):
+ * bring up the SPI HID transport and show what arrives, with a bounded
+ * pump so a dead SIO cannot hang the boot.
+ */
+static void input_verbose_session(const struct boot_args *ba)
+{
+	struct adt adt;
+	u64 pa = ba_kva_to_pa(ba, ba->device_tree);
+
+	if (!adt_init(&adt, (const void *)(uintptr_t)pa, ba->device_tree_size))
+		return;
+
+	printf("\ninput: SPI HID bring-up (dart-sio + sio)...\n");
+	if (!hid_start(&adt)) {
+		printf("input: transport unavailable "
+		       "(dart-sio/sio missing, locked or no ack)\n");
+		return;
+	}
+
+	u32 packets = hid_pump(2000, hid_verbose_report, NULL, 8);
+	printf("input: %u CRC-valid packets\n", packets);
+
+	printf("input: decoded events: ");
+	struct input_event e;
+	while (input_pop(&e)) {
+		if (e.type != INPUT_KEY || !e.state)
+			continue;
+		u8 c = e.code;
+		if (c >= 0x20 && c < 0x7f)
+			printf("%c", c);
+		else if (c == '\n')
+			printf("<enter> ");
+		else if (c == '\t')
+			printf("<tab> ");
+		else if (c == 0x1b)
+			printf("<esc> ");
+		else if (c == 0x08)
+			printf("<bksp> ");
+		else if (c)
+			printf("<%02x> ", c);
+	}
+	printf("\n");
+	input_reset();
+}
+
 static void verbose_boot(const struct boot_args *ba, u64 load_base,
 			 const struct wdt_state *wdt)
 {
@@ -404,6 +446,7 @@ static void verbose_boot(const struct boot_args *ba, u64 load_base,
 	dump_boot_args(ba);
 	printf("\n");
 	dump_adt(ba);
+	input_verbose_session(ba);
 #if CRAB_TEST_PAYLOAD_MB > 0
 	struct payload_result r;
 	printf("\npayload test: %u MiB ... ", CRAB_TEST_PAYLOAD_MB);

@@ -50,4 +50,16 @@ const struct adt_prop *adt_get_prop(const struct adt *adt,
 				    const struct adt_node_hdr *node,
 				    const char *name);
 
+/* Recursive search: first node whose "name" property equals `name`. */
+const struct adt_node_hdr *adt_find_by_name(const struct adt *adt,
+					    const char *name);
+
+/* Recursive search: first node whose "compatible" contains `needle`. */
+const struct adt_node_hdr *adt_find_by_compat(const struct adt *adt,
+					      const char *needle);
+
+/* Big-endian reg cell `index` of `node`, 0 when absent. */
+u64 adt_reg_cell(const struct adt *adt, const struct adt_node_hdr *node,
+		 u32 index);
+
 #endif

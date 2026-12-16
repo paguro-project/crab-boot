@@ -132,3 +132,81 @@ const struct adt_prop *adt_get_prop(const struct adt *adt,
 	adt_for_each_prop(adt, node, find_cb, &f);
 	return f.found;
 }
+
+struct node_find_ctx {
+	const struct adt *adt;
+	const char *needle;
+	bool by_compat;
+	const struct adt_node_hdr *found;
+};
+
+/* True if the property value is exactly the NUL-terminated `s`. */
+static bool prop_str_eq(const struct adt_prop *p, const char *s)
+{
+	u32 i = 0;
+
+	while (i < p->length && p->value[i] && s[i] &&
+	       p->value[i] == (u8)s[i])
+		i++;
+	return (i == p->length || !p->value[i]) && !s[i];
+}
+
+static bool node_find_cb(const struct adt_node_hdr *node, void *ctx)
+{
+	struct node_find_ctx *f = ctx;
+	const struct adt_prop *p = adt_get_prop(f->adt, node,
+						f->by_compat ? "compatible"
+							       : "name");
+	if (p) {
+		bool hit = f->by_compat ?
+			blob_contains(p->value, p->length, f->needle) :
+			prop_str_eq(p, f->needle);
+		if (hit) {
+			f->found = node;
+			return false;
+		}
+	}
+	return adt_for_each_child(f->adt, node, node_find_cb, ctx);
+}
+
+static const struct adt_node_hdr *adt_find(const struct adt *adt,
+					   const char *needle, bool by_compat)
+{
+	struct node_find_ctx f = { adt, needle, by_compat, NULL };
+
+	adt_for_each_child(adt, adt_root(adt), node_find_cb, &f);
+	return f.found;
+}
+
+const struct adt_node_hdr *adt_find_by_name(const struct adt *adt,
+					    const char *name)
+{
+	return adt_find(adt, name, false);
+}
+
+const struct adt_node_hdr *adt_find_by_compat(const struct adt *adt,
+					      const char *needle)
+{
+	return adt_find(adt, needle, true);
+}
+
+/*
+ * First reg value as a big-endian 64-bit cell (the SIO, DART and SPI
+ * blocks all use 64-bit cells); 0 when absent or shorter.
+ */
+u64 adt_reg_cell(const struct adt *adt, const struct adt_node_hdr *node,
+		 u32 index)
+{
+	const struct adt_prop *reg = adt_get_prop(adt, node, "reg");
+	u64 v = 0;
+
+	if (!reg)
+		return 0;
+	for (u32 i = 0; i < 8; i++) {
+		u32 off = index * 4 + i;
+		if (off >= reg->length)
+			break;
+		v = (v << 8) | reg->value[off];
+	}
+	return v;
+}

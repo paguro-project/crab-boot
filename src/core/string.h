@@ -14,4 +14,7 @@ int strcmp(const char *a, const char *b);
 void *memchr(const void *s, int c, size_t n);
 char *strrchr(const char *s, int c);
 
+/* True if `needle` occurs anywhere in the byte range (device-tree strings). */
+bool blob_contains(const u8 *hay, u32 hlen, const char *needle);
+
 #endif

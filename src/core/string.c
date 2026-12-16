@@ -89,6 +89,23 @@ void *memchr(const void *s, int c, size_t n)
 	return NULL;
 }
 
+bool blob_contains(const u8 *hay, u32 hlen, const char *needle)
+{
+	u32 n = 0;
+	while (needle[n])
+		n++;
+	if (hlen < n)
+		return false;
+	for (u32 i = 0; i + n <= hlen; i++) {
+		u32 k = 0;
+		while (k < n && hay[i + k] == (u8)needle[k])
+			k++;
+		if (k == n)
+			return true;
+	}
+	return false;
+}
+
 char *strrchr(const char *s, int c)
 {
 	const char *last = NULL;
