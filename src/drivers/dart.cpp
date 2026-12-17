@@ -4,7 +4,7 @@
 #include "adt.h"
 #include "mmio.h"
 
-/* hardware observation (T8110 params), :232 (locked check), :736 (bypass). */
+/* DART T8110 map: linux drivers/iommu/apple-dart.c (PROTECT/TCR/bypass). */
 constexpr u32 dartT8110Protect = 0x200;
 constexpr u32 dartT8110ProtectTtbrTcr = bit(0);
 constexpr u32 dartT8110TcrOff = 0x1000;
@@ -19,7 +19,7 @@ bool dartBypassByName(const struct adt *adt, const char *name)
 	if (!node)
 		return false;
 
-	u64 base = adtRegCell(adt, node, 0);
+	u64 base = adtRegPa(adt, node, adtParent(adt, node), 0);
 	if (!base)
 		return false;
 

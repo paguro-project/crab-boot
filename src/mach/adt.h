@@ -57,6 +57,15 @@ const struct adtNodeHdr *adtFindByName(const struct adt *adt,
 const struct adtNodeHdr *adtFindByCompat(const struct adt *adt,
 					 const char *needle);
 
-/* Big-endian reg cell `index` of `node`, 0 when absent. */
-u64 adtRegCell(const struct adt *adt, const struct adtNodeHdr *node,
-	       u32 index);
+/* Parent of `node` (nullptr for the root or a malformed node). */
+const struct adtNodeHdr *adtParent(const struct adt *adt,
+				   const struct adtNodeHdr *node);
+
+/*
+ * Physical address of reg cell `index` of `node`: little-endian 32-bit
+ * cells, the count taken from the parent's #address-cells (default 2, as
+ * on Apple Silicon), translated through the parent's `ranges` (walked up
+ * to the root). 0 when absent.
+ */
+u64 adtRegPa(const struct adt *adt, const struct adtNodeHdr *node,
+	     const struct adtNodeHdr *parent, u32 index);

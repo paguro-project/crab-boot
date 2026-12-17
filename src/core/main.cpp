@@ -13,6 +13,7 @@
 #include "fb.h"
 #include "hid.h"
 #include "input.h"
+#include "keymap.h"
 #include "printf.h"
 #include "string.h"
 #include "sysreg.h"
@@ -32,7 +33,71 @@ extern char _start[], __stack_top[];
 /* start.S: boot progress square at x = index * 64 px (see there). */
 extern "C" void fbMark(u64 index, const struct bootArgs *ba);
 
+/* Background of the boot screen (logo C array, see ui.cpp); the verbose
+ * console uses it too so the logo blends in. */
+extern const u32 logoBg;
+
 static u64 gLoadBase;
+
+/* Armed USB HID keyboard (boot protocol), pumped by pollInput below. */
+struct kbdState {
+	u8 slot; /* 0 while no keyboard is armed */
+	u8 ep;
+	u16 mps;
+	u8 report[8];
+	u32 dbgInterruptInCalls;
+	u32 dbgInterruptInSuccess;
+	u32 dbgReportsDecoded;
+	u32 dbgScrollEvents;
+};
+static kbdState gKbd;
+static Xhci *gUsb;
+u32 gDbgCfgEpResult = 0;
+
+/*
+ * less-like scrolling: poll the keyboard for one report (decoding it into
+ * the input ring) and apply arrow keys to the console viewport.
+ *
+ * Uses EP0 control transfer with HID Get Report request (class request 0x01)
+ * instead of interrupt IN, because QEMU's xHCI doesn't complete interrupt IN
+ * transfers for usb-kbd in the headless test.
+ */
+static void pollInput(void)
+{
+	if (gKbd.slot && gUsb) {
+		gKbd.dbgInterruptInCalls++;
+		/* HID Get Report: bmRequestType=0xA1 (Input|Interface|Class),
+		 * bRequest=0x01 (Get Report), wValue=(type<<8)|reportId,
+		 * wIndex=interface, wLength=report length.
+		 * For boot keyboard: report type=1 (Input), report ID=1,
+		 * interface=0, length=8. */
+		const u8 setup[8] = {
+			0xA1, 0x01,             /* Input, Get Report */
+			0x01, 0x00,             /* report ID 1, type Input */
+			0x00, 0x00,             /* interface 0 */
+			0x08, 0x00              /* length 8 */
+		};
+		if (gUsb->controlTransfer(gKbd.slot, setup, gKbd.report,
+					  sizeof(gKbd.report), true)) {
+			gKbd.dbgInterruptInSuccess++;
+			hidReportDefault(0, gKbd.report, sizeof(gKbd.report),
+					  nullptr);
+			gKbd.dbgReportsDecoded++;
+		}
+	}
+
+	struct inputEvent e;
+	while (InputQueue::pop(e)) {
+		if (e.type != InputType::key || !e.state)
+			continue;
+		if (e.code == keymapUp || e.code == keymapDown)
+			gKbd.dbgScrollEvents++;
+		if (e.code == keymapUp)
+			consoleScrollBy(-1);
+		else if (e.code == keymapDown)
+			consoleScrollBy(1);
+	}
+}
 
 static void dumpBootArgs(const struct bootArgs *ba)
 {
@@ -183,16 +248,6 @@ static void printStrList(const struct adtProp *p)
 	}
 }
 
-/* First reg cell, big-endian, 0 when absent or shorter than 4 bytes. */
-static u64 regFirst(const struct adtProp *reg)
-{
-	u64 v = 0;
-	if (!reg || reg->length < 4)
-		return 0;
-	for (u32 i = 0; i < 8 && i < reg->length; i++)
-		v = (v << 8) | reg->value[i];
-	return v;
-}
 
 /*
  * Nodes the input and storage plans care about (docs-untracked/
@@ -224,7 +279,8 @@ static struct adtProbe gProbes[] = {
 	{ "spmi/i2c",      "spmi",          0, false },
 };
 
-static void probeNode(const struct adt *adt, const struct adtNodeHdr *node)
+static void probeNode(const struct adt *adt, const struct adtNodeHdr *node,
+		      const struct adtNodeHdr *parent)
 {
 	const struct adtProp *name = adtGetProp(adt, node, "name");
 	const struct adtProp *compat = adtGetProp(adt, node, "compatible");
@@ -239,28 +295,29 @@ static void probeNode(const struct adt *adt, const struct adtNodeHdr *node)
 						    gProbes[i].needle));
 		if (hit) {
 			gProbes[i].found = true;
-			gProbes[i].reg = regFirst(adtGetProp(adt, node, "reg"));
+			gProbes[i].reg = adtRegPa(adt, node, parent, 0);
 		}
 	}
 }
 
 static void dumpNode(const struct adt *adt, const struct adtNodeHdr *node,
-		      u32 depth);
+		      const struct adtNodeHdr *parent, u32 depth);
 
 struct dumpFrame {
 	const struct adt *adt;
+	const struct adtNodeHdr *node;
 	u32 depth;
 };
 
 static bool dumpChildNode(const struct adtNodeHdr *node, void *ctx)
 {
 	struct dumpFrame *f = static_cast<struct dumpFrame *>(ctx);
-	dumpNode(f->adt, node, f->depth + 1);
+	dumpNode(f->adt, node, f->node, f->depth + 1);
 	return true;
 }
 
 static void dumpNode(const struct adt *adt, const struct adtNodeHdr *node,
-		      u32 depth)
+		      const struct adtNodeHdr *parent, u32 depth)
 {
 	const struct adtProp *name = adtGetProp(adt, node, "name");
 	const struct adtProp *compat = adtGetProp(adt, node, "compatible");
@@ -276,14 +333,13 @@ static void dumpNode(const struct adt *adt, const struct adtNodeHdr *node,
 		printStrList(compat);
 		printf("]");
 	}
-	u64 r = regFirst(reg);
 	if (reg)
-		printf("  reg 0x%llx", r);
+		printf("  reg 0x%llx", adtRegPa(adt, node, parent, 0));
 	printf("\n");
 
-	probeNode(adt, node);
+	probeNode(adt, node, parent);
 
-	struct dumpFrame f = { adt, depth };
+	struct dumpFrame f = { adt, node, depth };
 	if (!adtForEachChild(adt, node, dumpChildNode, &f))
 		printf("%*s<malformed child list>\n", (int)depth * 2, "");
 }
@@ -298,7 +354,7 @@ static void adtProbeSummary(void)
 		else
 			printf("MISSING");
 		if (gProbes[i].reg)
-			printf("  reg 0x%09llx", gProbes[i].reg);
+			printf("  reg 0x%llx", gProbes[i].reg);
 		printf("\n");
 	}
 }
@@ -320,7 +376,7 @@ static void dumpAdt(const struct bootArgs *ba)
 		printf("ADT: malformed property list\n");
 
 	printf("\nADT tree:\n");
-	dumpNode(&adt, root, 0);
+	dumpNode(&adt, root, nullptr, 0);
 	printf("\n");
 	adtProbeSummary();
 }
@@ -425,48 +481,51 @@ static void inputVerboseSession(const struct bootArgs *ba)
 /*
  * R1 first light (docs-untracked/USB-SUPPORT.md U1-U2): bring up the xHCI
  * host controller, report the port state and dump the descriptors of every
- * device found. The xHCI window is the first reg cell of the usb-drd node
- * (same layout the reference tracer3VerboseTracer uses); a plain "xhci" node wins
- * when present, which is what the QEMU scenario provides.
+ * device found. Only a plain "xhci" node is accepted — that is what the
+ * QEMU scenario provides. On real hardware the controller is a DWC3 behind
+ * usb-drd, which needs pmgr power, ATC PHY init, host mode and a dart-usb
+ * setup before any register access (VERBOSE-BOOT-FINDINGS.md §2); touching
+ * it there aborts the bus, so it is only reported, never dereferenced.
  */
 struct xhciFindCtx {
 	const struct adt *adt;
-	u64 regs;
+	const struct adtNodeHdr **out; /* hit node, written once */
 };
 
-static bool xhciFindChild(const struct adtNodeHdr *node, void *ctx)
+static bool xhciIsHit(const struct adt *adt, const struct adtNodeHdr *node)
 {
-	struct xhciFindCtx *f = static_cast<struct xhciFindCtx *>(ctx);
-	if (f->regs)
-		return false;
-	const struct adtProp *name = adtGetProp(f->adt, node, "name");
-	const struct adtProp *compat = adtGetProp(f->adt, node, "compatible");
-	bool hit =
-		(name && blobContains(name->value, name->length, "xhci")) ||
-		(compat && blobContains(compat->value, compat->length, "xhci")) ||
-		(name && blobContains(name->value, name->length, "usb-drd")) ||
-		(compat && blobContains(compat->value, compat->length, "usb-drd"));
-	if (hit) {
-		f->regs = regFirst(adtGetProp(f->adt, node, "reg"));
-		return false;
-	}
-	struct xhciFindCtx sub = { f->adt, 0 };
-	adtForEachChild(f->adt, node, xhciFindChild, &sub);
-	f->regs = sub.regs;
-	return !f->regs;
+	const struct adtProp *name = adtGetProp(adt, node, "name");
+	const struct adtProp *compat = adtGetProp(adt, node, "compatible");
+
+	return (name && blobContains(name->value, name->length, "xhci")) ||
+	       (compat && blobContains(compat->value, compat->length, "xhci"));
 }
 
-static u64 findXhciBase(const struct adt *adt)
+static bool xhciHit(const struct adtNodeHdr *child, void *p)
 {
-	struct xhciFindCtx ctx = { adt, 0 };
+	auto *c = static_cast<struct xhciFindCtx *>(p);
+
+	if (xhciIsHit(c->adt, child)) {
+		*c->out = child;
+		return false;
+	}
+	struct xhciFindCtx sub = { c->adt, c->out };
+
+	return adtForEachChild(c->adt, child, xhciHit, &sub);
+}
+
+/* Finds the plain xhci node; returns nullptr when there is none. */
+static const struct adtNodeHdr *findXhciNode(const struct adt *adt)
+{
 	const struct adtNodeHdr *root = adtRoot(adt);
-	const struct adtProp *name = adtGetProp(adt, root, "name");
-	const struct adtProp *compat = adtGetProp(adt, root, "compatible");
-	if ((name && blobContains(name->value, name->length, "xhci")) ||
-	    (compat && blobContains(compat->value, compat->length, "xhci")))
-		return regFirst(adtGetProp(adt, root, "reg"));
-	adtForEachChild(adt, root, xhciFindChild, &ctx);
-	return ctx.regs;
+
+	if (xhciIsHit(adt, root))
+		return root;
+	const struct adtNodeHdr *hit = nullptr;
+	struct xhciFindCtx c = { adt, &hit };
+
+	adtForEachChild(adt, root, xhciHit, &c);
+	return hit;
 }
 
 static void printHex(const u8 *v, u32 len)
@@ -498,10 +557,19 @@ static void usbVerboseSession(const struct bootArgs *ba)
 	if (!adtInit(&adt, (const void *)(uintptrT)pa, ba->deviceTreeSize))
 		return;
 
-	u64 regs = findXhciBase(&adt);
 	printf("\nusb: xHCI bring-up...\n");
+	const struct adtNodeHdr *xhciNode = findXhciNode(&adt);
+	if (!xhciNode) {
+		if (adtFindByCompat(&adt, "usb-drd"))
+			printf("usb: usb-drd present, not supported yet "
+			       "(needs pmgr power, ATC PHY, host mode, dart-usb)\n");
+		else
+			printf("usb: no xHCI node in the ADT\n");
+		return;
+	}
+	u64 regs = adtRegPa(&adt, xhciNode, adtParent(&adt, xhciNode), 0);
 	if (!regs) {
-		printf("usb: no xHCI/usb-drd node in the ADT\n");
+		printf("usb: xhci node has no reg\n");
 		return;
 	}
 
@@ -510,6 +578,7 @@ static void usbVerboseSession(const struct bootArgs *ba)
 		printf("usb: init failed\n");
 		return;
 	}
+	gUsb = &usb;
 	printf("usb: xHCI @ 0x%llx, %u ports, %u slots\n", regs, usb.maxPorts(),
 	       usb.slotCount());
 
@@ -583,47 +652,60 @@ static void usbVerboseSession(const struct bootArgs *ba)
 		printf("usb: slot %u: config %u bytes, %u interfaces\n", slot,
 		       total, cfgDesc[4]);
 		printHex(cfgDesc, total);
+
+		/* HID boot keyboard: an interface of class 3 (or carrying a
+		 * HID class descriptor) with an interrupt IN endpoint; its
+		 * 8-byte reports decode into the input ring (pollInput
+		 * scrolls the console with the arrow keys). */
+		bool inHid = false;
+		for (u32 d = 0; d + 2 <= total;) {
+			u32 len = cfgDesc[d];
+			if (len < 2)
+				break;
+			if (cfgDesc[d + 1] == 4)
+				inHid = cfgDesc[d + 4] == 0x03;
+			else if (cfgDesc[d + 1] == 0x21)
+				inHid = true; /* HID descriptor: same interface */
+			else if (cfgDesc[d + 1] == 5 && inHid) {
+				u8 addr = cfgDesc[d + 2];
+				if ((addr & 0x80) && (cfgDesc[d + 3] & 3) == 3) {
+					gKbd.slot = slot;
+					gKbd.ep = addr & 0x7f;
+					gKbd.mps =
+						cfgDesc[d + 4] |
+						(cfgDesc[d + 5] << 8);
+					printf("usb: slot %u: HID keyboard on "
+					       "ep %u, mps %u\n",
+					       slot, gKbd.ep, gKbd.mps);
+				}
+			}
+			d += len;
+		}
 	}
-}
-
-/* Pages are photographed on real hardware, so each one stays on screen for
- * a while before the next overwrites it. */
-constexpr u32 verbosePagePauseS = 6;
-
-static void verbosePage(u32 page, u32 pages)
-{
-	printf("\n--- page %u/%u: photograph now, next in %u s ---\n", page,
-	       pages, verbosePagePauseS);
-	u64 freq = readSysreg(Sysreg::cntfrqEl0);
-	u64 until = readSysreg(Sysreg::cntpctEl0) + freq * verbosePagePauseS;
-	while (readSysreg(Sysreg::cntpctEl0) < until)
-		;
 }
 
 static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 			 const struct wdtState *wdt)
 {
+	consoleSetLogo(true);
+	consoleSetColors(0xffffff, logoBg);
 	consoleInit();
 	consoleClear();
 
 	printf("crab-boot %s - M0 (verbose)\n", crabVersion);
 	printf("============================\n\n");
+	printf("arrow keys <up>/<down> scroll this text\n\n");
 	dumpCpuState(loadBase);
 	printf("\n");
-	verbosePage(1, 5);
 	wdtPrint(wdt);
 	printf("\n");
 	dumpBootArgs(ba);
 	printf("\n");
-	verbosePage(2, 5);
 	dumpAdt(ba);
-	verbosePage(3, 5);
 	/* USB before input: the SPI HID bring-up can fault on real hardware
 	 * and would otherwise hide the xHCI section. */
 	usbVerboseSession(ba);
-	verbosePage(4, 5);
 	inputVerboseSession(ba);
-	verbosePage(5, 5);
 #if crabTestPayloadMb > 0
 	struct payloadResult r;
 	printf("\npayload test: %u MiB ... ", crabTestPayloadMb);
@@ -635,7 +717,17 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 		printf("FAILED at offset 0x%llx: got 0x%08x, want 0x%08x\n",
 		       r.badOffset, r.got, r.want);
 #endif
-	printf("\nM0 done. Hold the power button to shut down.\n");
+	printf("\nM0 done. <up>/<down> scroll; hold the power button to shut "
+	       "down.\n");
+
+	/* less-like: keep the dump on screen and let the arrows move it. */
+	u64 freq = readSysreg(Sysreg::cntfrqEl0);
+	for (;;) {
+		pollInput();
+		u64 until = readSysreg(Sysreg::cntpctEl0) + freq / 100;
+		while (readSysreg(Sysreg::cntpctEl0) < until)
+			;
+	}
 }
 
 static void graphicalBoot(const struct bootArgs *ba)

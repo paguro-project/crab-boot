@@ -5,7 +5,7 @@
 #include "mmio.h"
 #include "sysreg.h"
 
-/* hardware observation: SPIRegs and R_CTRL/R_CFG/R_FIFOSTAT. */
+/* SPI controller map: linux drivers/spi/spi-apple.c (CTRL/CFG/STAT). */
 constexpr u32 spimcCtrl = 0x00;
 constexpr u32 spimcCtrlRxFifoReset = bit(3);
 constexpr u32 spimcCtrlTxFifoReset = bit(2);
@@ -54,7 +54,7 @@ bool spimcInit(struct spimc *spi, const struct adt *adt)
 	if (!node)
 		return false;
 
-	u64 base = adtRegCell(adt, node, 0);
+	u64 base = adtRegPa(adt, node, adtParent(adt, node), 0);
 	if (!base)
 		return false;
 

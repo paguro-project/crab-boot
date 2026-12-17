@@ -41,7 +41,7 @@ bool sioInit(struct sioDev *s, const struct adt *adt)
 	if (!node)
 		return false;
 
-	u64 base = adtRegCell(adt, node, 0);
+	u64 base = adtRegPa(adt, node, adtParent(adt, node), 0);
 	if (!base)
 		return false;
 
