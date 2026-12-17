@@ -7,7 +7,7 @@
  * MMIO accessors. With the MMU off every access is Device memory
  * (nGnRnE), so registers and DMA rings need no cache maintenance; the
  * barriers are kept as documentation of the ordering the protocols
- * require (see hardware observation, which does the same).
+ * require (the SIO mailbox protocol does the same).
  */
 inline u32 read32(u64 addr)
 {

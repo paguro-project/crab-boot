@@ -8,10 +8,9 @@
  * SPI HID link layer: the 256-byte packet format and its CRC-16/USB,
  * plus the spimc controller in polled mode.
  *
- * Packet layout: docs-untracked/INPUT-DRIVERS.md §3.3, from
- * hardware observation:53-62; CRC-16/USB over the
- * first 254 bytes, initial value 0 (hardware observation).
- * spimc register map: hardware observation (polled mode is
+ * Packet layout: docs-untracked/INPUT-DRIVERS.md §3.3, observed on
+ * hardware; CRC-16/USB over the first 254 bytes, initial value 0.
+ * spimc register map: linux drivers/spi/spi-apple.c (polled mode is
  * CFG.MODE = 0, no interrupt controller involved).
  */
 

@@ -15,8 +15,7 @@ constexpr u32 hidRxLen = 1024;
 constexpr u32 hidTxLen = 64;
 
 /*
- * Ring descriptor offsets observed by the tracer
- * (hardware observation:118-127): RX pointer/size at
+ * Ring descriptor offsets observed on hardware: RX pointer/size at
  * 0x48/0x50, TX pointer/size at 0xa8/0xb0. Treat as observations.
  */
 constexpr u32 ringRxPtr = 0x48;
@@ -24,7 +23,7 @@ constexpr u32 ringRxSize = 0x50;
 constexpr u32 ringTxPtr = 0xa8;
 constexpr u32 ringTxSize = 0xb0;
 
-/* SIO message types and SPI endpoints (hardware observation). */
+/* SIO message types and SPI endpoints (observed on hardware). */
 constexpr u32 sioTypeStart = 2;
 constexpr u32 sioTypeSetup = 3;
 constexpr u32 sioTypeSetupIo = 6;

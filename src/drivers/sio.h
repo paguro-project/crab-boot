@@ -8,12 +8,12 @@
  * SIO mailbox, the ASC protocol that carries the internal SPI HID
  * devices (docs-untracked/INPUT-DRIVERS.md §3.1-3.2).
  *
- * Register offsets: hardware observation (CPU control 0x44 with START
+ * Register offsets (observed on hardware): CPU control 0x44 with START
  * 0x10; mailbox area at base + 0x8000; A2I control 0x110 with FULL
  * BIT(16), send 0x800/0x808; I2A control 0x114 with EMPTY BIT(17),
- * recv 0x810/0x818).
- * Message word layout: hardware observation:70-77,
- * EP[7:0] TAG[12:8] TYPE[23:16] PARAM[31:24] DATA[63:32].
+ * recv 0x810/0x818.
+ * Message word layout: EP[7:0] TAG[12:8] TYPE[23:16] PARAM[31:24]
+ * DATA[63:32].
  */
 
 struct sioMsg {

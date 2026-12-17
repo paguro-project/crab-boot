@@ -7,9 +7,9 @@
  * Scancode → character decoding for the internal keyboard.
  *
  * Source of layout truth on Apple machines: the `kblang-calibration`
- * ADT node (hardware observation, keyboardTypes.h). This table is
- * the US HID set-1 boot scancode map (HID Usage Tables); the kblang
- * override is a later step (INPUT-DRIVERS.md §3.6).
+ * ADT node. This table is the US HID set-1 boot scancode map (HID
+ * Usage Tables); the kblang override is a later step (INPUT-DRIVERS.md
+ * §3.6).
  */
 
 /* Returned when the scancode is not a printable character. */
