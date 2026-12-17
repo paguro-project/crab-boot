@@ -47,6 +47,12 @@ constexpr u32 trbData = 3;
 constexpr u32 trbStatus = 4;
 constexpr u32 cmdEnableSlot = 9;
 constexpr u32 cmdAddressDevice = 11;
+constexpr u32 cmdConfigureEndpoint = 23;
+
+/* Endpoint context fields (xHCI spec 6.4.5, as Linux lays them out). */
+constexpr u32 epStateRunning = 1;
+constexpr u32 epIntervalShift = 16;
+constexpr u32 epTypeIntIn = 7; /* Linux's INT_IN_EP */
 
 /* Interrupter 0 registers, relative to the runtime space: slot 0 is
  * MFINDEX, interrupters start one stride later. */
@@ -70,6 +76,9 @@ constexpr u32 maxSlots = 64;
 alignas(64) static struct trb cmdRing[cmdRingTrbs];
 alignas(64) static struct trb ep0Ring[ep0RingTrbs];
 alignas(64) static struct trb eventRing[eventRingTrbs];
+/* One TRB per interrupt transfer: the ring wraps after every report. */
+alignas(64) static struct trb intRing[1];
+alignas(64) static u32 intEpCtx[8];
 alignas(64) static u64 dcbaa[maxSlots];
 /* Output contexts: 32-byte slot context plus 31 EP contexts of 32 bytes,
  * as the Address Device command writes them back. */
@@ -190,9 +199,9 @@ bool Xhci::resetPort(u32 port)
 	return false;
 }
 
-bool Xhci::waitEvent(u32 type, u32 *status, u32 *control)
+bool Xhci::waitEvent(u32 type, u32 *status, u32 *control, u32 spin)
 {
-	for (u32 i = 0; i < 2000000; i++) {
+	for (u32 i = 0; i < spin; i++) {
 		const struct trb *t = &eventRing[evIdx_];
 		if ((t->control & trbCycle) != (evCycle_ ? 1 : 0))
 			continue;
@@ -290,5 +299,60 @@ bool Xhci::controlTransfer(u8 slot, const u8 setup[8], u8 *buf, u32 len,
 	if ((status >> 24) != ccSuccess ||
 	    ((control >> trbSlotShift) & 0xff) != slot)
 		return false;
+	return true;
+}
+
+bool Xhci::interruptIn(u8 slot, u8 epIndex, u16 mps, u8 *buf, u32 len,
+		       u32 spin)
+{
+	if (!intEpReady_) {
+		/* EP context: interrupt IN, running, interval 8 x 125 us,
+		 * pointing at the single-TRB ring with cycle bit 1. */
+		u64 ringPa = trbPa(intRing);
+		intEpCtx[0] = epStateRunning | (8 << epIntervalShift);
+		intEpCtx[1] = (epTypeIntIn << 3) | ((u32)mps << 16);
+		intEpCtx[2] = (u32)(ringPa & ~0xfull) | 1;
+		intEpCtx[3] = (u32)(ringPa >> 32);
+		intEpCtx[4] = intEpCtx[5] = intEpCtx[6] = intEpCtx[7] = 0;
+
+		wr32(capLen_ + opCrcreLow,
+		     (u32)(cmdRing_ & ~0x3full) | (u32)crcreCrr);
+		wr32(capLen_ + opCrcreHigh, (u32)(cmdRing_ >> 32));
+		cmdRing[0] = {
+			(u64)(uintptrT)intEpCtx, 0,
+			trbCtrl(cmdConfigureEndpoint) | trbIoc |
+				(slot << trbSlotShift)
+		};
+		*(volatile u32 *)(uintptrT)doorbell_ = 0;
+		u32 status, control;
+		bool cmdOk = waitEvent(evCommandComplete, &status, &control, spin);
+		// Debug: record Configure Endpoint result
+		extern u32 gDbgCfgEpResult;
+		gDbgCfgEpResult = cmdOk ? ((status >> 24) == ccSuccess ? 1 : 2) : 3;
+		if (!cmdOk || (status >> 24) != ccSuccess)
+			return false;
+		intEpReady_ = true;
+		intCycle_ = true;
+	}
+
+	/* Arm one transfer: a single-TRB ring flips cycle on every wrap.
+	 * Build control word manually (trbCtrl always sets cycle bit, but we
+	 * need to control it via intCycle_). */
+	intRing[0].param = (u64)(uintptrT)buf;
+	intRing[0].status = len;
+	intRing[0].control =
+		(trbData << trbTypeShift) | trbDir | trbIoc |
+		(intCycle_ ? trbCycle : 0);
+	*(volatile u32 *)(uintptrT)(doorbell_ + slot * 4) = 1 << epIndex;
+
+	u32 status, control;
+	if (!waitEvent(evTransfer, &status, &control, spin))
+		return false;
+	if ((status >> 24) != ccSuccess)
+		return false;
+	if (((control >> trbSlotShift) & 0xff) != slot ||
+	    ((control >> 16) & 0xff) != epIndex)
+		return false;
+	intCycle_ = !intCycle_;
 	return true;
 }

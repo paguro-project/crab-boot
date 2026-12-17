@@ -253,8 +253,9 @@ add_custom_command(TARGET crab-boot POST_BUILD
 foreach(scenario ok verbose fault usb)
   set(_qemu_extra "")
   if(scenario STREQUAL "verbose" OR scenario STREQUAL "usb")
-    # The verbose build pauses 6 s per page; capture each page.
-    set(_qemu_extra --shots 4,10,16,22,28,32)
+    # The dump flows continuously (no page pauses); capture mid-dump and
+    # the settled final screen.
+    set(_qemu_extra --shots 6,20)
   endif()
   list(APPEND _qemu_cmds
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu/run.py

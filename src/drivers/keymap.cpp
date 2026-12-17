@@ -35,10 +35,12 @@ static const struct mapEntry gMap[] = {
 	{ 0x31, '\\' },
 	{ 0x33, ';' },  { 0x34, '\'' }, { 0x35, '`' },
 	{ 0x36, ',' },  { 0x37, '.' },  { 0x38, '/' },
+	/* Cursor keys: HID Usage Table 0x07 places them at 0x4f-0x52
+	 * (right, left, down, up), not the 0x50-0x53 block. */
+	{ 0x4f, keymapRight },
 	{ 0x50, keymapLeft },
-	{ 0x51, keymapRight },
-	{ 0x52, keymapDown },
-	{ 0x53, keymapUp },
+	{ 0x51, keymapDown },
+	{ 0x52, keymapUp },
 };
 
 /* Shifted variants; letters are uppercased in keymapChar(). */

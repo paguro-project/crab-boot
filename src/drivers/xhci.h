@@ -72,13 +72,23 @@ public:
 	bool controlTransfer(u8 slot, const u8 setup[8], u8 *buf, u32 len,
 			     bool in);
 
+	/*
+	 * Enables the interrupt IN endpoint `epIndex` of `slot` (Configure
+	 * Endpoint command on the first call) and arms one transfer of `len`
+	 * bytes into `buf`, `mps` being the endpoint's max packet size.
+	 * Polls up to `spin` iterations for the report. Returns false on
+	 * error or timeout; the next call re-arms the same endpoint.
+	 */
+	bool interruptIn(u8 slot, u8 epIndex, u16 mps, u8 *buf, u32 len,
+			 u32 spin);
+
 private:
 	u32 rd32(u32 off) const;
 	void wr32(u32 off, u32 val);
 
 	/* Consumes events until one of `type` shows up; copies its status and
-	 * control words. False on timeout. */
-	bool waitEvent(u32 type, u32 *status, u32 *control);
+	 * control words. False on timeout after `spin` polls. */
+	bool waitEvent(u32 type, u32 *status, u32 *control, u32 spin = 2000000);
 
 	u64 regs_ = 0;
 	u32 capLen_ = 0;
@@ -90,4 +100,6 @@ private:
 	u32 evIdx_ = 0;    /* event ring dequeue index */
 	bool evCycle_ = true; /* event ring cycle bit, starts at 1 */
 	u32 ep0Used_ = 0;  /* EP0 ring TRBs consumed by transfers */
+	bool intEpReady_ = false; /* interrupt endpoint configured */
+	bool intCycle_ = true;    /* cycle bit of the single-TRB int ring */
 };
