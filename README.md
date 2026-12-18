@@ -58,7 +58,7 @@ See [`docs/INSTALL.md`](docs/INSTALL.md).
 3. `main.c` reads the framebuffer from `boot_args.Video` and shows the boot screen (logo, progress bar, status line). With `-v` in the boot arguments it brings up the text console instead and prints the state it received. Text is anti-aliased: fonts are rasterized at build time into glyph atlases (`tools/fontgen.swift`) and blended at runtime.
 4. Exceptions print ESR/ELR/FAR/SPSR, the registers and the ELR offset inside the image. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
 
-With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`, and the console does not scroll (it wraps to the top).
+With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`. The console keeps a scrollback that the arrow keys of a USB keyboard move through; to keep uncached framebuffer writes cheap it composes each cell in RAM, writes it with 64-bit stores, and redraws scrolling output in batches (at most every 30 ms). The console font size is `CRAB_CONSOLE_FONT_PX` (default 20 px: 176 x 59 cells on the 2560x1600 panel).
 
 ## Layout
 
@@ -68,7 +68,7 @@ cmake/            bare-metal toolchain, image checks, deploy script
 src/core/         entry, self-relocation, exception vectors, boot flow,
                   boot_args, printf/string, linker script
 src/mach/         Apple Silicon machine layer: ADT reader, framebuffer,
-                  T8103 watchdogs
+                  T8103 watchdogs, GPIO/pin controller
 src/console/      full-screen text console and anti-aliased text
 src/ui/           boot screen: logo, progress bar, status line
 src/dt/           device tree fix-ups for Linux + vendored libfdt

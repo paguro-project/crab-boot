@@ -185,6 +185,11 @@ def main():
                          "settles, capture the framebuffer, inject arrow "
                          "keys through the QEMU monitor and re-capture so "
                          "the scroll can be verified from the PNGs")
+    ap.add_argument("--type-keys", default="",
+                    help="scroll-test extra: comma-separated QEMU key names "
+                         "(e.g. h,i,ret) typed after the scroll checks; the "
+                         "frame is saved as -scroll-typed for checking the "
+                         "keys: echo line")
     ap.add_argument("--boot-wait", type=float, default=40.0,
                     help="seconds to let the verbose boot run before the "
                          "scroll test injects keys (default 40)")
@@ -192,6 +197,12 @@ def main():
                     help="arrow-key presses per direction (default 12)")
     ap.add_argument("--key-hold-ms", type=int, default=150,
                     help="hold time per injected key in ms (default 150)")
+    ap.add_argument("--key-gap", type=float, default=0.5,
+                    help="seconds between key presses (default 0.5); a "
+                         "scroll redraws the whole 2560x1600 panel, slow "
+                         "under TCG, and QEMU's usb-kbd folds a release "
+                         "and the next press of the same key into one "
+                         "report if the guest has not polled in between")
     args = ap.parse_args()
     if args.scroll_test and args.scenario != "usb":
         args.scenario = "usb"
@@ -245,9 +256,11 @@ def main():
                 f.write(b"\0" * (8 << 20))
             cmd += ["-drive", f"if=none,id=usbhd,file={usb_disk},format=raw",
                     "-device", "qemu-xhci", "-device", "usb-storage,drive=usbhd",
-                    # A keyboard next to the disk: the verbose console's
-                    # arrow-key scrolling reads its boot reports.
-                    "-device", "usb-kbd"]
+                    # The keyboard sits behind a hub, as on the real
+                    # machine (USB-A keyboard on a USB-C hub): the verbose
+                    # console's arrow-key scrolling reads its boot reports.
+                    "-device", "usb-hub,port=2",
+                    "-device", "usb-kbd,port=2.1"]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
         if args.interactive:
@@ -276,7 +289,7 @@ def main():
                 for _ in range(count):
                     p.stdin.write(f"sendkey {key} {args.key_hold_ms}\n")
                     p.stdin.flush()
-                    time.sleep(args.key_hold_ms / 1000.0 + 0.05)
+                    time.sleep(args.key_hold_ms / 1000.0 + args.key_gap)
                 time.sleep(0.5)
 
             capture("base")
@@ -284,39 +297,35 @@ def main():
             capture("up")
             send_keys("down", args.scroll_keys)
             capture("down")
-            # Read debug counters from gKbd (ELF 0x8b090, loaded at 0x40200800)
-            gkbd_pa = 0x40200800 + 0x8b090
-            dbg_raw = os.path.join(tmp, "gkbd.raw")
-            p.stdin.write(f"pmemsave {gkbd_pa:#x} 32 \"{dbg_raw}\"\n")
-            p.stdin.flush()
-            # Read Configure Endpoint debug (ELF 0x8b200)
-            cfg_raw = os.path.join(tmp, "cfg.raw")
-            p.stdin.write(f"pmemsave {0x40200800 + 0x8b200:#x} 4 \"{cfg_raw}\"\n")
-            p.stdin.flush()
+            if args.type_keys:
+                for k in args.type_keys.split(","):
+                    p.stdin.write(f"sendkey {k.strip()} {args.key_hold_ms}\n")
+                    p.stdin.flush()
+                    time.sleep(args.key_hold_ms / 1000.0 + args.key_gap)
+                time.sleep(0.5)
+                capture("typed")
             p.stdin.write("quit\n")
             p.stdin.flush()
-            out, _ = p.communicate(timeout=60)
-            if os.path.exists(dbg_raw):
-                with open(dbg_raw, "rb") as f:
-                    dbg = f.read()
-                import struct
-                (slot, ep, mps, calls, succ, decoded, scroll_ev) = struct.unpack_from("<BBH8xIIII", dbg)
-                print(f"debug: slot={slot} ep={ep} mps={mps}")
-                print(f"debug: interruptIn calls={calls} success={succ}")
-                print(f"debug: reports decoded={decoded} scroll events={scroll_ev}")
-            if os.path.exists(cfg_raw):
-                with open(cfg_raw, "rb") as f:
-                    cfg = f.read()
-                import struct
-                (cfg_result,) = struct.unpack_from("<I", cfg)
-                print(f"debug: ConfigureEndpoint result={cfg_result} (0=not attempted, 1=success, 2=failed status, 3=timeout)")
+            p.communicate(timeout=60)
+            frames = {}
             for tag, raw in captures:
                 if not os.path.exists(raw):
                     continue
                 png = f"{stem}-scroll-{tag}{ext}"
                 with open(raw, "rb") as f:
-                    write_png(png, f.read(), FB_W, FB_H, FB_STRIDE)
+                    frames[tag] = f.read()
+                write_png(png, frames[tag], FB_W, FB_H, FB_STRIDE)
                 print(f"framebuffer: {png}")
+            if len(frames) != 3 + (1 if args.type_keys else 0):
+                sys.exit("scroll-test: FAILED, missing captures")
+            # Up must move the view; down by the same count must return
+            # to the bottom, i.e. the base view.
+            if frames["up"] == frames["base"]:
+                sys.exit("scroll-test: FAILED, <up> did not scroll")
+            if frames["down"] != frames["base"]:
+                sys.exit("scroll-test: FAILED, <down> did not return "
+                         "to the bottom")
+            print("scroll-test: OK")
             return
         shots = ([float(s) for s in args.shots.split(",") if s.strip()]
                  if args.shots else [args.wait])

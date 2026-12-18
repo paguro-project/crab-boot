@@ -11,17 +11,26 @@
 #include "bootArgs.h"
 #include "console.h"
 #include "fb.h"
+#include "hpm.h"
 #include "hid.h"
 #include "input.h"
 #include "keymap.h"
 #include "printf.h"
+#include "spiHid.h"
 #include "string.h"
 #include "sysreg.h"
 #include "ui.h"
+#include "usbhost.h"
 #include "wdt.h"
 #include "xhci.h"
 
 /* crabVersion, crabVerbose and crabTestPayloadMb come from CMake. */
+
+/* Build tag printed with the version: git describe does not change
+ * between uncommitted iterations, the tag does. Lets a photo of the panel
+ * identify the running image (b17 = i2c + CD3217 USB-C controller woken
+ * to S0 before the USB bring-up). */
+static constexpr const char *crabBuildTag = "b21";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -39,63 +48,102 @@ extern const u32 logoBg;
 
 static u64 gLoadBase;
 
-/* Armed USB HID keyboard (boot protocol), pumped by pollInput below. */
+/* USB HID boot keyboard found by usbVerboseSession, pumped by pollInput. */
 struct kbdState {
-	u8 slot; /* 0 while no keyboard is armed */
-	u8 ep;
-	u16 mps;
-	u8 report[8];
-	u32 dbgInterruptInCalls;
-	u32 dbgInterruptInSuccess;
-	u32 dbgReportsDecoded;
-	u32 dbgScrollEvents;
+	u8 slot; /* 0 while no keyboard is configured */
+	alignas(64) u8 report[8]; /* DMA target of the interrupt transfer */
 };
 static kbdState gKbd;
 static Xhci *gUsb;
-u32 gDbgCfgEpResult = 0;
+
+static bool hidVerboseReport(u8 dev, const u8 *data, u32 len, void *ctx);
 
 /*
- * less-like scrolling: poll the keyboard for one report (decoding it into
- * the input ring) and apply arrow keys to the console viewport.
- *
- * Uses EP0 control transfer with HID Get Report request (class request 0x01)
- * instead of interrupt IN, because QEMU's xHCI doesn't complete interrupt IN
- * transfers for usb-kbd in the headless test.
+ * less-like scrolling: collect a keyboard report if one arrived (decoding
+ * it into the input ring) and apply the arrow keys to the console. Nothing
+ * is echoed: a line per report would grow the scrollback being scrolled
+ * (and break the QEMU scroll-test's return-to-bottom check).
  */
-static void pollInput(void)
+/*
+ * Typed keys go to the "keys:" line opened after "M0 done": printable
+ * characters as themselves, Enter opens a new line, Backspace erases,
+ * anything else as <usage> (HID usage, hex), so both keyboards can be
+ * checked key by key.
+ */
+static void echoKey(const struct inputEvent &e)
 {
-	if (gKbd.slot && gUsb) {
-		gKbd.dbgInterruptInCalls++;
-		/* HID Get Report: bmRequestType=0xA1 (Input|Interface|Class),
-		 * bRequest=0x01 (Get Report), wValue=(type<<8)|reportId,
-		 * wIndex=interface, wLength=report length.
-		 * For boot keyboard: report type=1 (Input), report ID=1,
-		 * interface=0, length=8. */
-		const u8 setup[8] = {
-			0xA1, 0x01,             /* Input, Get Report */
-			0x01, 0x00,             /* report ID 1, type Input */
-			0x00, 0x00,             /* interface 0 */
-			0x08, 0x00              /* length 8 */
-		};
-		if (gUsb->controlTransfer(gKbd.slot, setup, gKbd.report,
-					  sizeof(gKbd.report), true)) {
-			gKbd.dbgInterruptInSuccess++;
-			hidReportDefault(0, gKbd.report, sizeof(gKbd.report),
-					  nullptr);
-			gKbd.dbgReportsDecoded++;
+	static u32 typed; /* characters on the current keys: line */
+	if (e.code >= 0x20 && e.code < 0x7f) {
+		printf("%c", e.code);
+		typed++;
+	} else if (e.code == keymapEnter) {
+		printf("\nkeys: ");
+		typed = 0;
+	} else if (e.code == keymapBackspace) {
+		if (typed) {
+			printf("\b");
+			typed--;
 		}
 	}
+	else if (e.code == keymapTab)
+		printf("<tab>");
+	else if (e.code == keymapEsc)
+		printf("<esc>");
+	else
+		printf("<%02x>", e.info);
+	consoleFlush();
+}
 
+/* Hold-to-scroll timing, close to common keyboard typematic defaults. */
+constexpr u64 scrollRepeatDelayMs = 300;
+constexpr u64 scrollRepeatMs = 30;
+
+static void pollInput(void)
+{
+	if (gKbd.slot && gUsb &&
+	    gUsb->pollInterruptIn(gKbd.report, sizeof(gKbd.report)))
+		hidReportDefault(0, gKbd.report, sizeof(gKbd.report), nullptr);
+
+	/* Internal keyboard/trackpad: one non-blocking pass, so
+	 * reports land in the same input ring as the USB ones. Verbose: a raw
+	 * packet on screen proves the transport even if the decoder is not. */
+	if (spiHidUp())
+		spiHidPoll(0, hidReportDefault, nullptr, 16);
+	else if (hidUp())
+		hidPump(0, hidVerboseReport, nullptr, 16);
+
+	/*
+	 * Typematic scrolling: a press scrolls one line at once; holding
+	 * the arrow keeps scrolling after scrollRepeatDelayMs, one line every
+	 * scrollRepeatMs, until its release. Neither keyboard repeats by
+	 * itself (both only report changes; USB idle rate is 0), so the
+	 * repeat is timed here.
+	 */
+	static s32 held;      /* -1 up, +1 down, 0 none */
+	static u64 nextRepeat; /* timerMs of the next repeated line */
 	struct inputEvent e;
 	while (InputQueue::pop(e)) {
-		if (e.type != InputType::key || !e.state)
+		if (e.type != InputType::key)
 			continue;
-		if (e.code == keymapUp || e.code == keymapDown)
-			gKbd.dbgScrollEvents++;
-		if (e.code == keymapUp)
-			consoleScrollBy(-1);
-		else if (e.code == keymapDown)
-			consoleScrollBy(1);
+		s32 dir = e.code == keymapUp ? -1 : e.code == keymapDown ? 1 : 0;
+		if (!dir) {
+			if (e.state)
+				echoKey(e);
+			continue;
+		}
+		/* Arrows are not echoed: a line per press would grow the
+		 * scrollback being scrolled through. */
+		if (e.state) {
+			held = dir;
+			nextRepeat = timerMs() + scrollRepeatDelayMs;
+			consoleScrollBy(dir);
+		} else if (held == dir) {
+			held = 0;
+		}
+	}
+	if (held && timerMs() >= nextRepeat) {
+		nextRepeat = timerMs() + scrollRepeatMs;
+		consoleScrollBy(held);
 	}
 }
 
@@ -257,27 +305,41 @@ static void printStrList(const struct adtProp *p)
  */
 struct adtProbe {
 	const char *label;
-	const char *needle; /* substring of the node name or compatible */
+	const char *match; /* exact node name, or a compatible substring */
+	bool byCompat;
 	u64 reg;
 	bool found;
 };
 
+/* Node names and compatibles as the j313 ADT spells them. Names are
+ * matched exactly: substrings hit unrelated nodes ("ans" is also in
+ * "mapper-ans", "sio" in "dart-sio"). */
 static struct adtProbe gProbes[] = {
-	{ "sio",           "sio",           0, false },
-	{ "spi (spimc)",   "spimc",         0, false },
-	{ "hid-transport", "hid-transport", 0, false },
-	{ "dart-sio",      "dart-sio",      0, false },
-	{ "dart-usb",      "dart-usb",      0, false },
-	{ "usb-drd",       "usb-drd",       0, false },
-	{ "atc-phy",       "atc-phy",       0, false },
-	{ "nvme/ans",      "ans",           0, false },
-	{ "nvme node",     "nvme",          0, false },
-	{ "pci",           "pci",           0, false },
-	{ "aic",           "aic",           0, false },
-	{ "pmgr",          "pmgr",          0, false },
-	{ "usb-c (tps)",   "tps6598",       0, false },
-	{ "spmi/i2c",      "spmi",          0, false },
+	{ "sio",            "sio",           false, 0, false },
+	{ "hid-transport",  "hid-transport", true,  0, false },
+	{ "dart-sio",       "dart-sio",      false, 0, false },
+	{ "gpio",           "gpio",          false, 0, false },
+	{ "nub-gpio",       "nub-gpio",      false, 0, false },
+	{ "usb-drd0",       "usb-drd0",      false, 0, false },
+	{ "atc-phy0",       "atc-phy0",      false, 0, false },
+	{ "dart-usb0",      "dart-usb0",     false, 0, false },
+	{ "usb-c (cd3217)", "cd3217",        true,  0, false },
+	{ "i2c0 (hpm bus)", "i2c0",          false, 0, false },
+	{ "ans (nvme)",     "ans",           false, 0, false },
+	{ "sart-ans",       "sart-ans",      false, 0, false },
+	{ "apcie",          "apcie",         false, 0, false },
+	{ "aic",            "aic",           false, 0, false },
+	{ "pmgr",           "pmgr",          false, 0, false },
 };
+
+/* True if the NUL-terminated blob `p` equals `s`. */
+static bool propIs(const struct adtProp *p, const char *s)
+{
+	u32 i = 0;
+	while (i < p->length && s[i] && p->value[i] == (u8)s[i])
+		i++;
+	return !s[i] && (i == p->length || !p->value[i]);
+}
 
 static void probeNode(const struct adt *adt, const struct adtNodeHdr *node,
 		      const struct adtNodeHdr *parent)
@@ -286,16 +348,16 @@ static void probeNode(const struct adt *adt, const struct adtNodeHdr *node,
 	const struct adtProp *compat = adtGetProp(adt, node, "compatible");
 
 	for (u32 i = 0; i < arraySize(gProbes); i++) {
-		if (gProbes[i].found)
+		struct adtProbe &pr = gProbes[i];
+		if (pr.found)
 			continue;
-		bool hit = (name && blobContains(name->value, name->length,
-						  gProbes[i].needle)) ||
-			   (compat && blobContains(compat->value,
-						    compat->length,
-						    gProbes[i].needle));
+		bool hit = pr.byCompat
+			? compat && blobContains(compat->value, compat->length,
+						 pr.match)
+			: name && propIs(name, pr.match);
 		if (hit) {
-			gProbes[i].found = true;
-			gProbes[i].reg = adtRegPa(adt, node, parent, 0);
+			pr.found = true;
+			pr.reg = adtRegPa(adt, node, parent, 0);
 		}
 	}
 }
@@ -344,18 +406,28 @@ static void dumpNode(const struct adt *adt, const struct adtNodeHdr *node,
 		printf("%*s<malformed child list>\n", (int)depth * 2, "");
 }
 
-static void adtProbeSummary(void)
+static void adtProbeSummary(const struct adt *adt)
 {
-	printf("\nADT probes (input/storage plans):\n");
+	printf("\nADT probes (input/storage plane):\n");
 	for (u32 i = 0; i < arraySize(gProbes); i++) {
-		printf("  %-14s ", gProbes[i].label);
-		if (gProbes[i].found)
-			printf("found");
-		else
-			printf("MISSING");
+		printf("  %-16s %s", gProbes[i].label,
+		       gProbes[i].found ? "found" : "MISSING");
 		if (gProbes[i].reg)
 			printf("  reg 0x%llx", gProbes[i].reg);
 		printf("\n");
+	}
+
+	/* The SPI controller that carries the internal keyboard/trackpad
+	 * is the hid-transport node's parent. */
+	const struct adtNodeHdr *hid = adtFindByCompat(adt, "hid-transport");
+	const struct adtNodeHdr *spi = hid ? adtParent(adt, hid) : nullptr;
+	if (spi) {
+		const struct adtProp *name = adtGetProp(adt, spi, "name");
+		printf("  %-16s ", "hid spi host");
+		if (name)
+			printNulStr(name->value, name->length);
+		printf("  reg 0x%llx\n",
+		       adtRegPa(adt, spi, adtParent(adt, spi), 0));
 	}
 }
 
@@ -378,7 +450,7 @@ static void dumpAdt(const struct bootArgs *ba)
 	printf("\nADT tree:\n");
 	dumpNode(&adt, root, nullptr, 0);
 	printf("\n");
-	adtProbeSummary();
+	adtProbeSummary(&adt);
 }
 
 #if crabTestPayloadMb > 0
@@ -445,14 +517,31 @@ static void inputVerboseSession(const struct bootArgs *ba)
 	if (!adtInit(&adt, (const void *)(uintptrT)pa, ba->deviceTreeSize))
 		return;
 
-	printf("\ninput: SPI HID bring-up (dart-sio + sio)...\n");
-	if (!hidStart(&adt)) {
-		printf("input: transport unavailable "
-		       "(dart-sio/sio missing, locked or no ack)\n");
-		return;
+	/*
+	 * Direct path first: the hid-transport device hangs off a CPU-side
+	 * spimc controller (driven by PIO in mainline spi-apple.c), powered
+	 * through its ADT enable pin. The SIO mailbox path stays as a
+	 * fallback only.
+	 */
+	printf("\ninput: SPI HID bring-up (spi PIO + enable pin)...\n");
+	consoleFlush(); /* the mode sweep waits on timeouts */
+	const char *why = nullptr;
+	u32 packets = 0;
+	if (spiHidStart(&adt, &why)) {
+		packets = spiHidPoll(2000, hidVerboseReport, nullptr, 64);
+	} else {
+		printf("input: direct spi unavailable: %s\n", why);
+		printf("\ninput: fallback, SIO mailbox bring-up...\n");
+		consoleFlush();
+		if (!hidStart(&adt, &why)) {
+			printf("input: transport unavailable: %s\n", why);
+			hidDumpRings();
+			return;
+		}
+		packets = hidPump(2000, hidVerboseReport, nullptr, 8);
+		if (!packets)
+			hidDumpRings();
 	}
-
-	u32 packets = hidPump(2000, hidVerboseReport, nullptr, 8);
 	printf("input: %u CRC-valid packets\n", packets);
 
 	printf("input: decoded events: ");
@@ -481,11 +570,10 @@ static void inputVerboseSession(const struct bootArgs *ba)
 /*
  * R1 first light (docs-untracked/USB-SUPPORT.md U1-U2): bring up the xHCI
  * host controller, report the port state and dump the descriptors of every
- * device found. Only a plain "xhci" node is accepted — that is what the
- * QEMU scenario provides. On real hardware the controller is a DWC3 behind
- * usb-drd, which needs pmgr power, ATC PHY init, host mode and a dart-usb
- * setup before any register access (VERBOSE-BOOT-FINDINGS.md §2); touching
- * it there aborts the bus, so it is only reported, never dereferenced.
+ * device found. A plain "xhci" node is used directly (the QEMU scenario);
+ * on real hardware the controller is a DWC3 behind usb-drd, which
+ * usbHostBringUp() powers, resets into host mode and exposes as the xHCI
+ * register window (USB-SUPPORT.md §5).
  */
 struct xhciFindCtx {
 	const struct adt *adt;
@@ -549,6 +637,275 @@ static const char *portSpeedName(u32 speed)
 	}
 }
 
+static void usbDelayMs(u32 ms)
+{
+	u64 end = timerMs() + ms;
+	while (timerMs() < end)
+		;
+}
+
+/* Hub class requests (USB 2.0 11.24.2): port features and status. */
+constexpr u8 hubFeatPortReset = 4;
+constexpr u8 hubFeatPortPower = 8;
+constexpr u8 hubFeatCPortConnection = 16;
+constexpr u8 hubFeatCPortReset = 20;
+constexpr u16 hubPortConnection = 1u << 0;  /* wPortStatus */
+constexpr u16 hubPortEnable = 1u << 1;
+constexpr u16 hubPortLowSpeed = 1u << 9;
+constexpr u16 hubPortHighSpeed = 1u << 10;
+constexpr u16 hubChangeReset = 1u << 4;     /* wPortChange */
+/* Hub tiers crab-boot follows below a root port (route string allows 5). */
+constexpr u32 usbMaxHubDepth = 2;
+
+static bool hubPortFeature(Xhci &usb, u8 slot, bool set, u8 feat, u8 port)
+{
+	const u8 req[8] = { 0x23, (u8)(set ? 3 : 1), feat, 0, port, 0, 0, 0 };
+	return usb.controlTransfer(slot, req, nullptr, 0, false);
+}
+
+static bool hubPortStatus(Xhci &usb, u8 slot, u8 port, u16 *status,
+			  u16 *change)
+{
+	alignas(8) static u8 st[4];
+	const u8 req[8] = { 0xa3, 0, 0, 0, port, 0, 4, 0 };
+	if (!usb.controlTransfer(slot, req, st, 4, true))
+		return false;
+	*status = (u16)(st[0] | (st[1] << 8));
+	*change = (u16)(st[2] | (st[3] << 8));
+	return true;
+}
+
+static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth);
+
+/*
+ * Hub (USB 2.0 chapter 11): read the hub descriptor, tell the xHC the
+ * slot is a hub, power every downstream port, then reset and enumerate
+ * each connected one. A high-speed hub's transaction translator carries
+ * low/full-speed children, so their slot context names it (xHCI 6.2.2).
+ * Multi-TT hubs run in their default single-TT setting (alternate
+ * setting 0), so MTT stays off.
+ */
+static void usbHub(Xhci &usb, u8 slot, const struct usbAttach &at,
+		   u32 depth)
+{
+	alignas(8) static u8 hd[16];
+	const u8 getHub[8] = { 0xa0, 6, 0, 0x29, 0, 0, sizeof(hd), 0 };
+	if (!usb.controlTransfer(slot, getHub, hd, sizeof(hd), true) ||
+	    hd[1] != 0x29) {
+		printf("usb: hub slot %u: no hub descriptor\n", slot);
+		return;
+	}
+	u8 ports = hd[2];
+	u16 chars = (u16)(hd[3] | (hd[4] << 8));
+	u8 ttThink = (u8)((chars >> 5) & 3);
+	u32 pwrGoodMs = hd[5] * 2u;
+	printf("usb: hub slot %u: %u ports, power-good %u ms, tt think %u\n",
+	       slot, ports, pwrGoodMs, ttThink);
+	if (ports > 15)
+		ports = 15; /* one route-string nibble per tier */
+
+	if (!usb.configureHub(slot, ports, false, ttThink))
+		printf("usb: hub slot %u: xHC hub setup failed\n", slot);
+
+	for (u8 p = 1; p <= ports; p++)
+		hubPortFeature(usb, slot, true, hubFeatPortPower, p);
+	usbDelayMs(pwrGoodMs);
+
+	/* A device behind a bus-powered hub needs its own power-up before
+	 * it pulls D+/D- up: poll up to 2 s for any connect, then the
+	 * 100 ms connect debounce (USB 2.0 7.1.7.3). */
+	u64 until = timerMs() + 2000;
+	bool any = false;
+	while (!any && timerMs() < until) {
+		for (u8 p = 1; p <= ports && !any; p++) {
+			u16 st = 0, ch = 0;
+			any = hubPortStatus(usb, slot, p, &st, &ch) &&
+			      (st & hubPortConnection);
+		}
+		if (!any)
+			usbDelayMs(20);
+	}
+	usbDelayMs(100);
+
+	bool hubHigh = usb.slotSpeed(slot) == speedHigh;
+	for (u8 p = 1; p <= ports; p++) {
+		u16 st = 0, ch = 0;
+		if (!hubPortStatus(usb, slot, p, &st, &ch)) {
+			printf("usb: hub slot %u port %u: status failed\n",
+			       slot, p);
+			continue;
+		}
+		if (!(st & hubPortConnection)) {
+			/* wPortStatus bit 8 = port power (USB 2.0 11.24.2.7). */
+			printf("usb: hub slot %u port %u: empty (status 0x%04x "
+			       "change 0x%04x)\n",
+			       slot, p, st, ch);
+			continue;
+		}
+
+		hubPortFeature(usb, slot, true, hubFeatPortReset, p);
+		u64 end = timerMs() + 500;
+		while (hubPortStatus(usb, slot, p, &st, &ch) &&
+		       !(ch & hubChangeReset) && timerMs() < end)
+			;
+		hubPortFeature(usb, slot, false, hubFeatCPortReset, p);
+		hubPortFeature(usb, slot, false, hubFeatCPortConnection, p);
+		if (!(st & hubPortEnable)) {
+			printf("usb: hub slot %u port %u: reset failed "
+			       "(status 0x%04x)\n", slot, p, st);
+			continue;
+		}
+		usbDelayMs(10); /* reset recovery, USB 2.0 7.1.7.5 */
+
+		u32 speed = (st & hubPortLowSpeed)    ? speedLow
+			    : (st & hubPortHighSpeed) ? speedHigh
+						      : speedFull;
+		printf("usb: hub slot %u port %u: %s device\n", slot, p,
+		       portSpeedName(speed));
+
+		struct usbAttach child = at;
+		child.speed = speed;
+		child.route = at.route | ((u32)p << (4 * depth));
+		if (hubHigh && speed != speedHigh) {
+			child.ttSlot = slot;
+			child.ttPort = p;
+		}
+		usbEnumerate(usb, child, depth + 1);
+	}
+}
+
+/*
+ * Address one device, read its descriptors, and either configure a HID
+ * boot keyboard or, for a hub, enumerate what hangs below it.
+ */
+static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
+{
+	alignas(8) static u8 cfgDesc[256];
+	alignas(8) static u8 devDesc[18];
+
+	u8 slot = usb.addressDevice(at);
+	if (!slot) {
+		printf("usb: port %u route 0x%x: no slot for the device\n",
+		       at.rootPort, at.route);
+		return;
+	}
+
+	/* Low/full speed: EP0 starts at 8 bytes; read bMaxPacketSize0
+	 * first and widen it (USB 2.0 9.6.1, 5.5.3). */
+	u32 speed = usb.slotSpeed(slot);
+	if (speed == speedLow || speed == speedFull) {
+		const u8 getDev8[8] = { 0x80, 6, 0x00, 0x01, 0, 0, 8, 0 };
+		if (usb.controlTransfer(slot, getDev8, devDesc, 8, true) &&
+		    devDesc[7] > 8 && !usb.setEp0Mps(slot, devDesc[7]))
+			printf("usb: slot %u: EP0 mps %u not taken\n", slot,
+			       devDesc[7]);
+	}
+
+	/* Device descriptor (18 bytes). */
+	const u8 getDev[8] = { 0x80, 6, 0x00, 0x01, 0, 0, 18, 0 };
+	if (!usb.controlTransfer(slot, getDev, devDesc, 18, true)) {
+		printf("usb: slot %u: GET_DESCRIPTOR(device) failed\n", slot);
+		return;
+	}
+	printf("usb: slot %u: vid 0x%02x%02x pid 0x%02x%02x class 0x%02x\n",
+	       slot, devDesc[9], devDesc[8], devDesc[11], devDesc[10],
+	       devDesc[4]);
+	printHex(devDesc, 18);
+
+	/* Configuration descriptor: header first, then the whole thing. */
+	const u8 getCfgHead[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 9, 0 };
+	if (!usb.controlTransfer(slot, getCfgHead, cfgDesc, 9, true)) {
+		printf("usb: slot %u: GET_DESCRIPTOR(config) failed\n", slot);
+		return;
+	}
+	u32 total = cfgDesc[2] | (cfgDesc[3] << 8);
+	if (total > sizeof(cfgDesc))
+		total = sizeof(cfgDesc);
+	if (total < 9)
+		total = 9;
+	u8 getCfg[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 0, 0 };
+	getCfg[6] = (u8)(total & 0xff);
+	getCfg[7] = (u8)(total >> 8);
+	if (total > 9 &&
+	    !usb.controlTransfer(slot, getCfg, cfgDesc, total, true)) {
+		printf("usb: slot %u: config read failed\n", slot);
+		return;
+	}
+	printf("usb: slot %u: config %u bytes, %u interfaces\n", slot, total,
+	       cfgDesc[4]);
+	printHex(cfgDesc, total);
+
+	/* Hub: device class 9 (USB 2.0 11.23.1). Configure, then walk it. */
+	if (devDesc[4] == 0x09) {
+		const u8 setConfig[8] = { 0x00, 9, cfgDesc[5], 0, 0, 0, 0, 0 };
+		if (!usb.controlTransfer(slot, setConfig, nullptr, 0, false)) {
+			printf("usb: slot %u: SET_CONFIGURATION failed\n",
+			       slot);
+			return;
+		}
+		if (depth >= usbMaxHubDepth) {
+			printf("usb: slot %u: hub too deep, skipped\n", slot);
+			return;
+		}
+		usbHub(usb, slot, at, depth);
+		return;
+	}
+
+	/* HID boot keyboard (HID 1.11 4.2, 4.3): interface class 3,
+	 * subclass 1 (boot), protocol 1 (keyboard), with an interrupt
+	 * IN endpoint. */
+	u8 kbdIface = 0xff, kbdEp = 0, kbdInterval = 0;
+	u16 kbdMps = 0;
+	bool inKbd = false;
+	for (u32 d = 0; d + 2 <= total;) {
+		u32 len = cfgDesc[d];
+		if (len < 2 || d + len > total)
+			break;
+		if (cfgDesc[d + 1] == 4 && len >= 9) {
+			inKbd = cfgDesc[d + 5] == 0x03 &&
+				cfgDesc[d + 6] == 0x01 &&
+				cfgDesc[d + 7] == 0x01;
+			if (inKbd)
+				kbdIface = cfgDesc[d + 2];
+		} else if (cfgDesc[d + 1] == 5 && len >= 7 && inKbd &&
+			   !kbdEp) {
+			u8 addr = cfgDesc[d + 2];
+			if ((addr & 0x80) && (cfgDesc[d + 3] & 3) == 3) {
+				kbdEp = addr & 0x0f;
+				kbdMps = (u16)(cfgDesc[d + 4] |
+					       (cfgDesc[d + 5] << 8)) &
+					 0x7ff;
+				kbdInterval = cfgDesc[d + 6];
+			}
+		}
+		d += len;
+	}
+
+	/* The xHC learns about the endpoint first (Configure Endpoint),
+	 * then the device is put in the Configured state (USB 2.0
+	 * 9.4.7); interrupt endpoints stay unusable before that. */
+	bool kbd = kbdEp && !gKbd.slot &&
+		   usb.configureInterruptIn(slot, kbdEp, kbdMps, kbdInterval);
+	const u8 setConfig[8] = { 0x00, 9, cfgDesc[5], 0, 0, 0, 0, 0 };
+	if (!usb.controlTransfer(slot, setConfig, nullptr, 0, false)) {
+		printf("usb: slot %u: SET_CONFIGURATION failed\n", slot);
+		return;
+	}
+	if (!kbd)
+		return;
+
+	/* Boot protocol, so reports are the fixed 8-byte layout, and
+	 * idle 0: report only on change (HID 1.11 7.2.4, 7.2.5). */
+	const u8 setProtocol[8] = { 0x21, 0x0b, 0, 0, kbdIface, 0, 0, 0 };
+	const u8 setIdle[8] = { 0x21, 0x0a, 0, 0, kbdIface, 0, 0, 0 };
+	if (!usb.controlTransfer(slot, setProtocol, nullptr, 0, false))
+		printf("usb: slot %u: SET_PROTOCOL(boot) failed\n", slot);
+	usb.controlTransfer(slot, setIdle, nullptr, 0, false);
+	gKbd.slot = slot;
+	printf("usb: slot %u: HID boot keyboard, ep %u IN, mps %u, "
+	       "interval %u\n", slot, kbdEp, kbdMps, kbdInterval);
+}
+
 static void usbVerboseSession(const struct bootArgs *ba)
 {
 	struct adt adt;
@@ -558,18 +915,30 @@ static void usbVerboseSession(const struct bootArgs *ba)
 		return;
 
 	printf("\nusb: xHCI bring-up...\n");
+	consoleFlush(); /* port polling and transfers wait */
 	const struct adtNodeHdr *xhciNode = findXhciNode(&adt);
-	if (!xhciNode) {
-		if (adtFindByCompat(&adt, "usb-drd"))
-			printf("usb: usb-drd present, not supported yet "
-			       "(needs pmgr power, ATC PHY, host mode, dart-usb)\n");
-		else
-			printf("usb: no xHCI node in the ADT\n");
-		return;
-	}
-	u64 regs = adtRegPa(&adt, xhciNode, adtParent(&adt, xhciNode), 0);
-	if (!regs) {
-		printf("usb: xhci node has no reg\n");
+	u64 regs = 0;
+	if (xhciNode) {
+		regs = adtRegPa(&adt, xhciNode, adtParent(&adt, xhciNode), 0);
+		if (!regs) {
+			printf("usb: xhci node has no reg\n");
+			return;
+		}
+	} else if (adtFindByCompat(&adt, "usb-drd")) {
+		/* The USB-C port controller first: asleep, it gives the
+		 * port no VBUS and a bus-powered hub never connects (b16:
+		 * PORTSC pp 1, pls 5, no CCS on both ports). */
+		u32 hpms = hpmPowerUp(&adt);
+		printf("usb: %u usb-c controller(s) in S0\n", hpms);
+		UsbHost r = usbHostBringUp(&adt, &regs);
+		if (r != UsbHost::ok) {
+			printf("usb: dwc3 bring-up failed: %s\n",
+			       usbHostName(r));
+			return;
+		}
+		printf("usb: dwc3 in host mode, xHCI window 0x%llx\n", regs);
+	} else {
+		printf("usb: no xHCI node in the ADT\n");
 		return;
 	}
 
@@ -582,105 +951,37 @@ static void usbVerboseSession(const struct bootArgs *ba)
 	printf("usb: xHCI @ 0x%llx, %u ports, %u slots\n", regs, usb.maxPorts(),
 	       usb.slotCount());
 
-	static u8 cfgDesc[256];
 	for (u32 p = 1; p <= usb.maxPorts(); p++) {
 		usb.setPortPower(p);
+		/* Up to 1 s for a connect: a bus-powered hub needs VBUS, its
+		 * own power-up and the 100 ms connect debounce first. */
 		u32 sc = 0;
-		for (u32 i = 0; i < 1000000; i++) {
+		u64 end = timerMs() + 1000;
+		do {
 			sc = usb.portStatus(p);
-			if (sc & portCcs)
-				break;
-		}
+		} while (!(sc & portCcs) && timerMs() < end);
 		if (!(sc & portCcs)) {
-			printf("usb: port %u: no device\n", p);
+			/* PORTSC fields (xHCI 5.4.8): PP bit 9, PLS bits 8:5 (5 =
+			 * RxDetect, 4 = Disabled), CCS bit 0. Without a connect,
+			 * PP set says the controller drives power; VBUS itself
+			 * comes from the USB-C port controller. */
+			printf("usb: port %u: no device (portsc 0x%08x: pp %u "
+			       "pls %u)\n",
+			       p, sc, (sc >> 9) & 1, (sc >> 5) & 0xf);
 			continue;
 		}
-		printf("usb: port %u up, %s\n", p,
-		       portSpeedName((sc & portSpeedMask) >> portSpeedShift));
+		/* USB 2.0 speed is only known after the reset: high-speed
+		 * devices chirp during it (USB 2.0 7.1.7.5). */
 		if (!usb.resetPort(p)) {
 			printf("usb: port %u: reset failed\n", p);
 			continue;
 		}
-		u8 slot = usb.addressDevice(p);
-		if (!slot) {
-			printf("usb: port %u: no slot for the device\n", p);
-			continue;
-		}
-
-		/* Device descriptor (18 bytes). */
-		u8 devDesc[18];
-		const u8 getDev[8] = { 0x80, 6, 0x00, 0x01, 0, 0, 18, 0 };
-		if (!usb.controlTransfer(slot, getDev, devDesc, 18, true)) {
-			printf("usb: slot %u: GET_DESCRIPTOR(device) failed\n",
-			       slot);
-			continue;
-		}
-		printf("usb: slot %u: vid 0x%02x%02x pid 0x%02x%02x class 0x%02x\n",
-		       slot, devDesc[9], devDesc[8], devDesc[11], devDesc[10],
-		       devDesc[5]);
-		printHex(devDesc, 18);
-
-		/* Configuration descriptor: header first, then the whole thing. */
-		u8 cfgHead[9];
-		const u8 getCfgHead[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 9, 0 };
-		if (!usb.controlTransfer(slot, getCfgHead, cfgHead, 9, true)) {
-			printf("usb: slot %u: GET_DESCRIPTOR(config) failed\n",
-			       slot);
-			continue;
-		}
-		u32 total = cfgHead[2] | (cfgHead[3] << 8);
-		if (total > sizeof(cfgDesc))
-			total = sizeof(cfgDesc);
-		u8 getCfg[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 0, 0 };
-		getCfg[6] = (u8)(total & 0xff);
-		getCfg[7] = (u8)(total >> 8);
-		if (total > 9 &&
-		    !usb.controlTransfer(slot, getCfg, cfgDesc, total, true)) {
-			printf("usb: slot %u: config read failed\n", slot);
-			continue;
-		}
-		if (total <= 9) {
-			cfgDesc[0] = cfgHead[0];
-			cfgDesc[1] = cfgHead[1];
-			cfgDesc[2] = cfgHead[2];
-			cfgDesc[3] = cfgHead[3];
-			cfgDesc[4] = cfgHead[4];
-			for (u32 i = 5; i < 9; i++)
-				cfgDesc[i] = cfgHead[i];
-			total = 9;
-		}
-		printf("usb: slot %u: config %u bytes, %u interfaces\n", slot,
-		       total, cfgDesc[4]);
-		printHex(cfgDesc, total);
-
-		/* HID boot keyboard: an interface of class 3 (or carrying a
-		 * HID class descriptor) with an interrupt IN endpoint; its
-		 * 8-byte reports decode into the input ring (pollInput
-		 * scrolls the console with the arrow keys). */
-		bool inHid = false;
-		for (u32 d = 0; d + 2 <= total;) {
-			u32 len = cfgDesc[d];
-			if (len < 2)
-				break;
-			if (cfgDesc[d + 1] == 4)
-				inHid = cfgDesc[d + 4] == 0x03;
-			else if (cfgDesc[d + 1] == 0x21)
-				inHid = true; /* HID descriptor: same interface */
-			else if (cfgDesc[d + 1] == 5 && inHid) {
-				u8 addr = cfgDesc[d + 2];
-				if ((addr & 0x80) && (cfgDesc[d + 3] & 3) == 3) {
-					gKbd.slot = slot;
-					gKbd.ep = addr & 0x7f;
-					gKbd.mps =
-						cfgDesc[d + 4] |
-						(cfgDesc[d + 5] << 8);
-					printf("usb: slot %u: HID keyboard on "
-					       "ep %u, mps %u\n",
-					       slot, gKbd.ep, gKbd.mps);
-				}
-			}
-			d += len;
-		}
+		sc = usb.portStatus(p);
+		printf("usb: port %u up, %s\n", p,
+		       portSpeedName((sc & portSpeedMask) >> portSpeedShift));
+		struct usbAttach at;
+		at.rootPort = p;
+		usbEnumerate(usb, at, 0);
 	}
 }
 
@@ -692,9 +993,8 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 	consoleInit();
 	consoleClear();
 
-	printf("crab-boot %s - M0 (verbose)\n", crabVersion);
+	printf("crab-boot %s %s - M0 (verbose)\n", crabVersion, crabBuildTag);
 	printf("============================\n\n");
-	printf("arrow keys <up>/<down> scroll this text\n\n");
 	dumpCpuState(loadBase);
 	printf("\n");
 	wdtPrint(wdt);
@@ -717,8 +1017,11 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 		printf("FAILED at offset 0x%llx: got 0x%08x, want 0x%08x\n",
 		       r.badOffset, r.got, r.want);
 #endif
-	printf("\nM0 done. <up>/<down> scroll; hold the power button to shut "
-	       "down.\n");
+	printf("\nM0 done. %shold the power button to shut down.\n",
+	       (gKbd.slot || hidUp() || spiHidUp()) ? "<up>/<down> scroll; " : "");
+	printf("keys: ");
+
+	consoleFlush();
 
 	/* less-like: keep the dump on screen and let the arrows move it. */
 	u64 freq = readSysreg(Sysreg::cntfrqEl0);
@@ -850,5 +1153,6 @@ extern "C" void crabException(u64 type, struct excFrame *f)
 			printf("x%-2d 0x%016llx  ", j, f->x[j]);
 		printf("\n");
 	}
+	consoleFlush();
 	halt();
 }

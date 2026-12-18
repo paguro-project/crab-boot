@@ -10,7 +10,8 @@
  */
 
 enum class InputType : u8 {
-	key = 1,    /* code: keymap key code, state: 1 down / 0 up */
+	key = 1,    /* code: keymap key code, state: 1 down / 0 up,
+		       info: HID usage */
 	finger = 2, /* code: finger slot, state: 1 contact / 0 lift */
 	motion = 3, /* info: dx << 16 | dy (trackpad scroll/move) */
 };

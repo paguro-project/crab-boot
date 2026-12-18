@@ -81,6 +81,13 @@ inline u64 readSysreg(Sysreg r)
 	return v;
 }
 
+/* Milliseconds from the generic timer (CNTPCT / CNTFRQ is seconds). */
+inline u64 timerMs()
+{
+	return readSysreg(Sysreg::cntpctEl0) * 1000 /
+	       readSysreg(Sysreg::cntfrqEl0);
+}
+
 inline u32 currentEl()
 {
 	return (readSysreg(Sysreg::currentEl) >> 2) & 3;

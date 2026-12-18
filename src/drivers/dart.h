@@ -4,20 +4,27 @@
 #include "adt.h"
 
 /*
- * Minimal DART for the input stack: T8110 variant, bypass only.
+ * Minimal DART for the input stack: bypass only, so IOVA == PA for the
+ * static buffers and no page tables are needed (the MMU is off).
  *
- * With the MMU off and static buffers, making IOVA == PA means no page
- * tables are programmed at all (docs-untracked/INPUT-DRIVERS.md §3.5).
- * Register offsets and the bypass bits follow the DART T8110 map as in
- * linux drivers/iommu/apple-dart.c (dartT8110Protect 0x200,
- * dartT8110TcrOff 0x1000, BYPASS_DART BIT(1), BYPASS_DAPF BIT(2),
- * TRANSLATE_ENABLE BIT(0)).
+ * Two register maps, picked from the node's "compatible": "dart,t8020"
+ * (T8103/M1, e.g. dart-sio and dart-usb on j313) and "dart,t8110".
+ * Offsets and bits follow linux drivers/iommu/apple-dart.c.
  */
 
-/*
- * Bypasses the DART named `name` (e.g. "dart-sio"). Returns false when
- * the node is absent or its TTBR/TCR block is locked (protect bit set),
- * which would mean iBoot owns the translation.
- */
-bool dartBypassByName(const struct adt *adt, const char *name);
+enum class DartResult {
+	ok,
+	missing,      /* no node or no reg */
+	unknownType,  /* compatible is neither t8020 nor t8110 */
+	noBypass,     /* PARAMS2 says bypass is unsupported */
+	locked,       /* iBoot locked the configuration until reboot */
+	verifyFailed, /* TCR did not read back as bypass */
+};
 
+const char *dartResultName(DartResult r);
+
+/* Puts every stream of every instance (reg entry) of the DART named
+ * `name` (e.g. "dart-sio") in bypass; `instances` gets how many were
+ * set up. */
+DartResult dartBypassByName(const struct adt *adt, const char *name,
+			    u32 *instances = nullptr);

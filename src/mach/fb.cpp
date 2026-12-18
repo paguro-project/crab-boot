@@ -99,3 +99,24 @@ void fbPlot(u32 x, u32 y, u32 color)
 	if (fb.ready && x < fb.width && y < fb.height)
 		fb.base[(u64)y * fb.stridePx + x] = color;
 }
+
+void fbBlit(u32 x, u32 y, u32 w, u32 h, const u32 *px)
+{
+	if (!fb.ready || x + w > fb.width || y + h > fb.height)
+		return;
+
+	for (u32 j = 0; j < h; j++) {
+		volatile u32 *p = fb.base + (u64)(y + j) * fb.stridePx + x;
+		const u32 *s = px + (u64)j * w;
+		u32 i = 0;
+		if (((uintptrT)p & 7) && i < w) {
+			p[0] = s[0];
+			i = 1;
+		}
+		volatile u64 *p64 = (volatile u64 *)(p + i);
+		for (; i + 1 < w; i += 2)
+			*p64++ = (u64)s[i] | (u64)s[i + 1] << 32;
+		if (i < w)
+			p[i] = s[i];
+	}
+}

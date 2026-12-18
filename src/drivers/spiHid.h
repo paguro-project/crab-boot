@@ -45,15 +45,51 @@ class SpiHidReasm {
 	u8 buf[spihidReportMax] = {};
 };
 
-/* The spimc controller node (compatible "spi-1,spimc"). */
+/* The spimc controller that is the parent of the "hid-transport" node. */
 struct spimc {
 	u64 base;
+	u32 csDelayUs; /* CS asserted to first clock, see spimcXfer */
 };
 
-/* Fills `spi` from the ADT; false when the node is absent. */
+/*
+ * Fills `spi` from the ADT and puts the controller in the idle state
+ * (FIFOs reset, CS high, no interrupts, polled mode); false when the
+ * node is absent.
+ */
 bool spimcInit(struct spimc *spi, const struct adt *adt);
 
-/* One full-duplex transfer of `len` bytes (tx may be nullptr for dummy). */
-bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len);
+/*
+ * One full-duplex transfer of `len` bytes (tx may be nullptr for a dummy
+ * read); `modeBits` selects CPOL/CPHA. Polled, bounded by a 200 ms
+ * timeout; false on timeout or unfinished transfer.
+ */
+bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len,
+	       u32 modeBits);
+
+/*
+ * Direct transport for the internal keyboard/trackpad (INPUT-DRIVERS.md
+ * P1'): the hid-transport device sits on a CPU-side spimc controller,
+ * which the mainline drivers/spi/spi-apple.c drives by PIO, so no SIO
+ * coprocessor is involved. The device only answers once it is powered
+ * through its enable pin and signals pending data on an IRQ pin; both
+ * pins come from the node's ADT "function-*" properties.
+ *
+ * spiHidStart powers the controller's PMGR domains, resolves the pins,
+ * power-cycles the device and sweeps the four CPOL/CPHA modes until a
+ * CRC-valid packet arrives, printing what it sees. False when no mode
+ * yields a packet; `why` (optional) then names the failed step.
+ */
+bool spiHidStart(const struct adt *adt, const char **why = nullptr);
+
+/* True once spiHidStart found a working mode. */
+bool spiHidUp();
+
+/*
+ * Reads packets while the IRQ pin is asserted (or every 10 ms when the
+ * pin is unknown) for up to timeoutMs, reassembles them and fires cb per
+ * whole report. timeoutMs = 0 does one non-blocking pass. Returns the
+ * number of CRC-valid packets.
+ */
+u32 spiHidPoll(u32 timeoutMs, spiHidReportCb cb, void *ctx, u32 maxPackets);
 
 u16 spiHidCrc16(const u8 *p, u32 len);

@@ -25,4 +25,10 @@ void fbFill(u32 x, u32 y, u32 w, u32 h, u32 color);
 void fbBlitRgb(u32 x, u32 y, u32 w, u32 h, const u8 *rgb);
 /* One pixel, ignored outside the screen. */
 void fbPlot(u32 x, u32 y, u32 color);
+/*
+ * Copies a w x h block of native pixels (fbColor values, `w` per row) to
+ * (x, y). Rows go out as 64-bit stores where the address allows it: half
+ * the bus transactions of per-pixel writes on uncached memory.
+ */
+void fbBlit(u32 x, u32 y, u32 w, u32 h, const u32 *px);
 

@@ -16,6 +16,12 @@ void consoleSetLogo(bool on);
 void consoleClear(void);
 void consolePutc(char c);
 void consoleWrite(const char *s);
+/*
+ * Brings the panel up to date with the output. Scrolling output is
+ * redrawn in batches, so call this before any wait (polling loops,
+ * timeouts, halting) to show the last lines.
+ */
+void consoleFlush(void);
 bool consoleReady(void);
 /*
  * less-like navigation: moves the viewport by `lines` rows (negative for

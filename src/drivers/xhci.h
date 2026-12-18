@@ -1,34 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Minimal xHCI host controller (roadmap R1, docs-untracked/USB-SUPPORT.md
- * U1-U2): capability read, HCE reset, event/command rings, port power and
- * reset, slot addressing and EP0 control transfers. Polled, no interrupts,
- * no heap: every DMA buffer is a static array (PA == VA with the MMU off).
+ * Minimal xHCI host controller (roadmap R1): capability read, HC reset,
+ * event/command rings, port power and reset, slot addressing, EP0 control
+ * transfers and one interrupt IN endpoint. Polled, no interrupts, no heap:
+ * every DMA buffer is a static array (PA == VA with the MMU off).
  *
- * Register and TRB layouts follow the xHCI specification as implemented by
- * QEMU's xhci model and the Linux xhci driver (they agree field for field).
+ * Register, context and TRB layouts follow the xHCI specification
+ * (rev. 1.2); section numbers are cited next to each field.
  */
 
 #pragma once
 
 #include "types.h"
 
-/* PORTSC bits (xHCI spec 5.4.8). */
+/* PORTSC bits (xHCI 5.4.8). */
 constexpr u32 portCcs = 1u << 0;  /* current connect status */
-constexpr u32 portCsc = 1u << 17; /* connect status change */
-constexpr u32 portPr = 1u << 4;  /* port reset */
-constexpr u32 portPp = 1u << 9;  /* port power */
-constexpr u32 portLws = 1 << 16; /* local write status */
+constexpr u32 portPr = 1u << 4;   /* port reset */
+constexpr u32 portPp = 1u << 9;   /* port power */
 constexpr u32 portSpeedShift = 10;
 constexpr u32 portSpeedMask = 0xf << portSpeedShift;
+constexpr u32 portLws = 1u << 16; /* local write status */
+constexpr u32 portCsc = 1u << 17; /* connect status change */
+constexpr u32 portPrc = 1u << 21; /* port reset change */
 
-/* Event TRB types (xHCI spec 6.4.6). */
+/* Port speed IDs (xHCI 7.2.2.1.1, default PSI values). */
+constexpr u32 speedFull = 1;
+constexpr u32 speedLow = 2;
+constexpr u32 speedHigh = 3;
+constexpr u32 speedSuper = 4;
+
+/* Event TRB types (xHCI 6.4.6). */
 constexpr u32 evTransfer = 32;
 constexpr u32 evCommandComplete = 33;
 constexpr u32 evPortStatusChange = 34;
 
-/* Completion codes: CC_SUCCESS is 1, not 0. */
+/* Completion codes (xHCI 6.4.5): success is 1, not 0. */
 constexpr u32 ccSuccess = 1;
+constexpr u32 ccShortPacket = 13;
 
 /* Transfer Request Block: DW0/DW1 parameter, DW2 status, DW3 control. */
 struct trb {
@@ -37,19 +45,45 @@ struct trb {
 	u32 control;
 };
 
-/* Input context for the Address Device command. Each block is one context
- * stride (32 bytes, as QEMU and Linux lay them out): control, slot context,
- * then the EP0 context at +64. */
-struct inputContext {
-	u32 ic[8];     /* [0] drop flags, [1] add flags: 3 = slot + EP0 */
-	u32 slot[8];   /* [0] hub path, [1] 23:16 root port, [2] 31:22 interrupter,
-			 [3] slot state */
-	u32 ep[8];     /* [0] state/interval, [1] type+MPS+mult, [2] dequeue low
-			 + cycle, [3] dequeue high, [4] reserved */
+/*
+ * Producer side of a single-segment ring closed by a Link TRB with
+ * Toggle Cycle (xHCI 4.9.2): `n` TRBs of storage, the last one is the
+ * Link TRB, so n - 1 are usable per lap.
+ */
+struct trbRing {
+	struct trb *base = nullptr;
+	u32 n = 0;
+	u32 enq = 0;
+	bool cycle = true;
+
+	void reset(struct trb *storage, u32 count);
+	/* Writes one TRB at the enqueue pointer with the producer cycle bit
+	 * (unless `deferCycle`, see Xhci::controlTransfer) and advances,
+	 * following the Link TRB. Returns the written slot. */
+	struct trb *push(u64 param, u32 status, u32 control,
+			 bool deferCycle = false);
+};
+
+/*
+ * Where a device sits in the USB tree (xHCI 6.2.2 slot context): the root
+ * port it hangs off, the route string (one 4-bit downstream port number
+ * per hub tier, USB 3.2 10.1.3.3; 0 for a device on a root port), its
+ * speed, and for a low/full-speed device behind a high-speed hub the
+ * transaction translator (hub slot id and the hub port it is on).
+ */
+struct usbAttach {
+	u32 rootPort = 0;
+	u32 route = 0;
+	u32 speed = 0; /* PSI value; 0 = read it from the root PORTSC */
+	u8 ttSlot = 0;
+	u8 ttPort = 0;
 };
 
 class Xhci {
 public:
+	/* Most slots crab-boot drives: each gets its own EP0 ring. */
+	static constexpr u32 maxDevices = 8;
+
 	/* Reads the capabilities, resets the controller and sets up the event
 	 * ring, the device context base address array and the command ring.
 	 * `regs` is the physical base of the xHCI register window. */
@@ -63,32 +97,71 @@ public:
 	/* Drives PORTSC.PR and waits for the reset to finish. */
 	bool resetPort(u32 port);
 
-	/* Enables a slot for `port` and addresses it. Returns the slot id,
-	 * 0 on failure. */
+	/* Enables a slot for the device on root port `port` and addresses
+	 * it. Returns the slot id, 0 on failure. */
 	u8 addressDevice(u32 port);
+	/* Same, for a device anywhere in the tree (behind hubs). */
+	u8 addressDevice(const struct usbAttach &at);
+	/* Speed (PSI value) of an addressed slot. */
+	u32 slotSpeed(u8 slot) const
+	{
+		return slot && slot <= maxDevices ? portSpeed_[slot] : 0;
+	}
+	/*
+	 * Updates EP0's max packet size once bMaxPacketSize0 is known
+	 * (Evaluate Context, xHCI 4.6.7): low/full-speed devices start at
+	 * 8 and may use up to 64.
+	 */
+	bool setEp0Mps(u8 slot, u16 mps);
+	/*
+	 * Marks `slot` as a hub with `ports` downstream ports (Configure
+	 * Endpoint with only the slot context, as linux xhci.c
+	 * xhci_update_hub_device does): Hub, MTT, Number of Ports and the
+	 * TT think time (hub descriptor wHubCharacteristics bits 6:5).
+	 */
+	bool configureHub(u8 slot, u8 ports, bool mtt, u8 ttThink);
 
-	/* EP0 control transfer: `setup` is the 8-byte setup packet, the data
-	 * stage moves `len` bytes to/from `buf`. */
+	/* EP0 control transfer: `setup` is the 8-byte setup packet; the data
+	 * stage moves `len` bytes to/from `buf` (none when len is 0). */
 	bool controlTransfer(u8 slot, const u8 setup[8], u8 *buf, u32 len,
 			     bool in);
 
 	/*
-	 * Enables the interrupt IN endpoint `epIndex` of `slot` (Configure
-	 * Endpoint command on the first call) and arms one transfer of `len`
-	 * bytes into `buf`, `mps` being the endpoint's max packet size.
-	 * Polls up to `spin` iterations for the report. Returns false on
-	 * error or timeout; the next call re-arms the same endpoint.
+	 * Adds interrupt IN endpoint `epNum` (1..15) of `slot` with a
+	 * Configure Endpoint command. `bInterval` is the endpoint
+	 * descriptor's field, converted per the device speed (xHCI 6.2.3.6).
+	 * Only one interrupt endpoint is supported.
 	 */
-	bool interruptIn(u8 slot, u8 epIndex, u16 mps, u8 *buf, u32 len,
-			 u32 spin);
+	bool configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval);
+
+	/*
+	 * Non-blocking report read on the configured interrupt endpoint:
+	 * keeps one transfer of `len` bytes into `buf` armed (the device NAKs
+	 * until it has a report) and returns true once it completes, then
+	 * re-arms on the next call. `buf` must stay valid while armed.
+	 */
+	bool pollInterruptIn(u8 *buf, u32 len);
 
 private:
 	u32 rd32(u32 off) const;
 	void wr32(u32 off, u32 val);
+	void ringDoorbell(u32 slot, u32 target);
 
-	/* Consumes events until one of `type` shows up; copies its status and
-	 * control words. False on timeout after `spin` polls. */
-	bool waitEvent(u32 type, u32 *status, u32 *control, u32 spin = 2000000);
+	/* Issues a command TRB and waits for its completion event. Returns
+	 * the completion code (0 on timeout); `slotOut` gets the slot id. */
+	u32 command(u64 param, u32 control, u8 *slotOut = nullptr);
+
+	/* One pass over the event ring: consumes a single event if present,
+	 * records it, and returns true. */
+	bool handleEvent();
+	/* Polls handleEvent until `done` turns true or `ms` elapse. */
+	bool waitFor(const bool &done, u32 ms);
+	/* One control TD on EP0; returns the completion code, 0 on
+	 * timeout. */
+	u32 controlOnce(u8 slot, const u8 setup[8], u8 *buf, u32 len, bool in);
+	/* Gets a halted or stuck EP0 back to Running at the enqueue
+	 * pointer (xHCI 4.6.8, 4.6.9, 4.6.10). */
+	bool recoverEp0(u8 slot);
 
 	u64 regs_ = 0;
 	u32 capLen_ = 0;
@@ -96,10 +169,27 @@ private:
 	u32 slotCount_ = 0;
 	u64 doorbell_ = 0; /* doorbell array, absolute */
 	u32 rtOff_ = 0;    /* runtime register space, offset from regs_ */
-	u64 cmdRing_ = 0;  /* TRB array backing the command ring */
-	u32 evIdx_ = 0;    /* event ring dequeue index */
-	bool evCycle_ = true; /* event ring cycle bit, starts at 1 */
-	u32 ep0Used_ = 0;  /* EP0 ring TRBs consumed by transfers */
-	bool intEpReady_ = false; /* interrupt endpoint configured */
-	bool intCycle_ = true;    /* cycle bit of the single-TRB int ring */
+
+	struct trbRing cmdRing_;
+	u32 evIdx_ = 0;       /* event ring dequeue index */
+	bool evCycle_ = true; /* event ring consumer cycle state */
+
+	/* Latest command completion. */
+	bool cmdDone_ = false;
+	u32 cmdCc_ = 0;
+	u8 cmdSlot_ = 0;
+
+	/* EP0 transfers: one outstanding per controller (polled). */
+	struct trbRing ep0Ring_[maxDevices + 1]; /* indexed by slot id */
+	u8 portSpeed_[maxDevices + 1] = {};
+	bool ctrlDone_ = false;
+	u32 ctrlCc_ = 0;
+
+	/* The interrupt IN endpoint. */
+	struct trbRing intRing_;
+	u8 intSlot_ = 0;
+	u8 intDci_ = 0;
+	bool intArmed_ = false;
+	bool intDone_ = false;
+	u32 intCc_ = 0;
 };

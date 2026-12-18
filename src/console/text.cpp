@@ -88,14 +88,45 @@ u32 textDraw(const struct face *f, u32 x, u32 y, const char *s,
 	return (pen + 32) / 64 - x;
 }
 
+/* Largest console cell composed off-screen (the 26 px face is 16 x 35). */
+constexpr u32 cellMaxW = 32;
+constexpr u32 cellMaxH = 64;
+static u32 gCell[cellMaxW * cellMaxH];
+
 void textCell(const struct face *f, u32 x, u32 y, char c,
 	       const struct ink *ink)
 {
 	u32 w = f->cellWidth, h = f->lineHeight;
 	const struct glyph *g = lookup(f, c);
 
-	fbFill(x, y, w, h, ink->bg);
-	if (g && g->w)
-		drawGlyph(f, g, (s32)x, (s32)(y + f->ascent), ink, (s32)x,
-			   (s32)y, (s32)(x + w), (s32)(y + h));
+	if (w > cellMaxW || h > cellMaxH) {
+		/* Too big to compose: background, then glyph on top. */
+		fbFill(x, y, w, h, ink->bg);
+		if (g && g->w)
+			drawGlyph(f, g, (s32)x, (s32)(y + f->ascent), ink,
+				   (s32)x, (s32)y, (s32)(x + w), (s32)(y + h));
+		return;
+	}
+
+	/* Compose the cell in RAM so each panel pixel is written once. */
+	for (u32 i = 0; i < w * h; i++)
+		gCell[i] = ink->bg;
+	if (g && g->w) {
+		const u8 *bits = f->bits + g->offset;
+		s32 x0 = g->left;
+		s32 y0 = (s32)f->ascent - g->top;
+		for (s32 j = 0; j < g->h; j++) {
+			s32 cy = y0 + j;
+			if (cy < 0 || cy >= (s32)h)
+				continue;
+			for (s32 i = 0; i < g->w; i++) {
+				s32 cx = x0 + i;
+				u8 a = bits[j * g->w + i];
+				if (a && cx >= 0 && cx < (s32)w)
+					gCell[(u32)cy * w + (u32)cx] =
+						ink->level[a];
+			}
+		}
+	}
+	fbBlit(x, y, w, h, gCell);
 }

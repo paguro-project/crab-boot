@@ -191,6 +191,47 @@ const struct adtNodeHdr *adtFindByCompat(const struct adt *adt,
 	return adtFind(adt, needle, true);
 }
 
+struct phandleCtx {
+	const struct adt *adt;
+	u32 phandle;
+	const struct adtNodeHdr *found;
+};
+
+static bool phandleCb(const struct adtNodeHdr *node, void *ctx)
+{
+	auto *f = static_cast<struct phandleCtx *>(ctx);
+
+	if (adtGetU32(f->adt, node, "AAPL,phandle", 0) == f->phandle) {
+		f->found = node;
+		return false;
+	}
+	return adtForEachChild(f->adt, node, phandleCb, ctx);
+}
+
+const struct adtNodeHdr *adtFindByPhandle(const struct adt *adt,
+					  u32 phandle)
+{
+	if (!phandle)
+		return nullptr;
+	struct phandleCtx f = { adt, phandle, nullptr };
+
+	adtForEachChild(adt, adtRoot(adt), phandleCb, &f);
+	return f.found;
+}
+
+u32 adtGetU32(const struct adt *adt, const struct adtNodeHdr *node,
+	      const char *name, u32 dflt)
+{
+	if (!node)
+		return dflt;
+	const struct adtProp *p = adtGetProp(adt, node, name);
+
+	if (!p || p->length < 4)
+		return dflt;
+	return (u32)p->value[0] | ((u32)p->value[1] << 8) |
+	       ((u32)p->value[2] << 16) | ((u32)p->value[3] << 24);
+}
+
 struct parentCtx {
 	const struct adt *adt;
 	const struct adtNodeHdr *node; /* the node whose children we walk */
@@ -240,16 +281,19 @@ static u64 regCellLe(const struct adtProp *reg, u32 index)
 
 /*
  * reg entry `index` as a little-endian address of `cells` cells: the
- * first cell is the low word, so walk the entry backwards.
+ * first cell is the low word, so walk the entry backwards. Entries are
+ * address + size, so the stride is `cells + sizeCells` (missing the size
+ * cells made every index above 0 read the wrong words).
  */
-static u64 regAddrLe(const struct adtProp *reg, u32 cells, u32 index)
+static u64 regAddrLe(const struct adtProp *reg, u32 cells, u32 sizeCells,
+		     u32 index)
 {
 	u64 v = 0;
 
 	if (!reg)
 		return 0;
 	for (u32 i = cells; i-- > 0;) {
-		u32 c = index * cells + i;
+		u32 c = index * (cells + sizeCells) + i;
 
 		if (reg->length < (c + 1) * 4)
 			continue; /* short property: skip the missing cell */
@@ -324,7 +368,8 @@ u64 adtRegPa(const struct adt *adt, const struct adtNodeHdr *node,
 {
 	u64 addr =
 		regAddrLe(adtGetProp(adt, node, "reg"),
-			  propU32(adt, parent, "#address-cells", 2), index);
+			  propU32(adt, parent, "#address-cells", 2),
+			  propU32(adt, parent, "#size-cells", 2), index);
 
 	if (!addr)
 		return 0;

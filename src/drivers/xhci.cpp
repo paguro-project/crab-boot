@@ -7,55 +7,104 @@
 #include "xhci.h"
 
 #include "printf.h"
+#include "sysreg.h"
 #include "types.h"
 
-/* Capability registers (offset 0x00). */
-constexpr u32 capHciVersion = 0x00;
-constexpr u32 capHcParams1 = 0x04;
+/* Capability registers (xHCI 5.3). */
+constexpr u32 capHciVersion = 0x00; /* CAPLENGTH in bits 7:0 */
+constexpr u32 capHcsParams1 = 0x04;
+constexpr u32 capHcsParams2 = 0x08;
+constexpr u32 capHccParams1 = 0x10;
+constexpr u32 hccCsz = 1u << 2; /* 64-byte contexts */
 constexpr u32 capDbOff = 0x14;
-constexpr u32 capRtsoff = 0x18;
+constexpr u32 capRtsOff = 0x18;
 
-/* Operational registers, relative to CAPLENGTH. */
+/* Operational registers, relative to CAPLENGTH (xHCI 5.4). */
 constexpr u32 opUsbcmd = 0x00;
 constexpr u32 opUsbsts = 0x04;
-constexpr u32 opCrcreLow = 0x18;
-constexpr u32 opCrcreHigh = 0x1c;
+constexpr u32 opPagesize = 0x08;
+constexpr u32 opCrcrLow = 0x18;
+constexpr u32 opCrcrHigh = 0x1c;
 constexpr u32 opDcbaapLow = 0x30;
 constexpr u32 opDcbaapHigh = 0x34;
+constexpr u32 opConfig = 0x38;
 constexpr u32 opPortBase = 0x400; /* PORTSC of port 1, stride 0x10 */
 
-/* USBCMD / USBSTS bits. */
-constexpr u32 cmdRs = 1u << 0;  /* run/stop */
+/* USBCMD / USBSTS bits (xHCI 5.4.1, 5.4.2). */
+constexpr u32 cmdRs = 1u << 0; /* run/stop */
 constexpr u32 cmdHcRst = 1u << 1;
-constexpr u32 stsHch = 1u << 0; /* host controller halted */
+constexpr u32 stsHch = 1u << 0;  /* host controller halted */
+constexpr u32 stsCnr = 1u << 11; /* controller not ready */
 
-/* CRCR bit: command ring run. */
-constexpr u64 crcreCrr = 1ull << 3;
+/* CRCR: ring cycle state (xHCI 5.4.5). */
+constexpr u32 crcrRcs = 1u << 0;
 
-/* TRB control word (DW3). */
+/* TRB control word, DW3 (xHCI 6.4). */
 constexpr u32 trbCycle = 1u << 0;
+constexpr u32 trbToggleCycle = 1u << 1; /* Link TRB */
+constexpr u32 trbIsp = 1u << 2;        /* interrupt on short packet */
 constexpr u32 trbIoc = 1u << 5;
+constexpr u32 trbIdt = 1u << 6; /* setup TRB: immediate data */
 constexpr u32 trbTypeShift = 10;
 constexpr u32 trbTypeMask = 0x3f;
-constexpr u32 trbDir = 1u << 16; /* 1 = IN */
-constexpr u32 trbIdt = 1u << 6;  /* setup TRB: IDT, mandatory */
+constexpr u32 trbTrtShift = 16; /* setup TRB: transfer type */
+constexpr u32 trbDir = 1u << 16; /* data/status TRB: 1 = IN */
 constexpr u32 trbSlotShift = 24;
 
-/* TRB types (xHCI spec 6.4). */
+/* Setup TRB transfer types (xHCI 6.4.1.2.1). */
+constexpr u32 trtNoData = 0;
+constexpr u32 trtOut = 2;
+constexpr u32 trtIn = 3;
+
+/* TRB types (xHCI 6.4.6). */
+constexpr u32 trbNormal = 1;
 constexpr u32 trbSetup = 2;
 constexpr u32 trbData = 3;
 constexpr u32 trbStatus = 4;
+constexpr u32 trbLink = 6;
 constexpr u32 cmdEnableSlot = 9;
 constexpr u32 cmdAddressDevice = 11;
-constexpr u32 cmdConfigureEndpoint = 23;
+constexpr u32 cmdConfigureEndpoint = 12;
+constexpr u32 cmdEvaluateContext = 13;
+constexpr u32 cmdResetEndpoint = 14;
+constexpr u32 cmdStopEndpoint = 15;
+constexpr u32 cmdSetTrDequeue = 16;
+constexpr u32 trbEpShift = 16; /* endpoint id (DCI) in command TRBs */
 
-/* Endpoint context fields (xHCI spec 6.4.5, as Linux lays them out). */
+/* Endpoint context DW0 state (xHCI 6.2.3). */
 constexpr u32 epStateRunning = 1;
-constexpr u32 epIntervalShift = 16;
-constexpr u32 epTypeIntIn = 7; /* Linux's INT_IN_EP */
+constexpr u32 epStateHalted = 2;
 
-/* Interrupter 0 registers, relative to the runtime space: slot 0 is
- * MFINDEX, interrupters start one stride later. */
+/* Completion codes worth a retry (xHCI 6.4.5): transaction error,
+ * babble, and no event at all. A STALL is the device's answer. */
+constexpr u32 ccTimeout = 0;
+constexpr u32 ccTransactionError = 4;
+constexpr u32 ccBabble = 3;
+constexpr u32 ctrlTries = 3;
+
+/* Slot context (xHCI 6.2.2). */
+constexpr u32 slotSpeedShift = 20;
+constexpr u32 slotEntriesShift = 27;
+constexpr u32 slotEntriesMask = 0x1fu << slotEntriesShift;
+constexpr u32 slotRootPortShift = 16;
+constexpr u32 slotRouteMask = 0xfffff;   /* DW0 19:0 */
+constexpr u32 slotMtt = 1u << 25;        /* DW0 */
+constexpr u32 slotHub = 1u << 26;        /* DW0 */
+constexpr u32 slotNumPortsShift = 24;    /* DW1 31:24 */
+constexpr u32 slotTtPortShift = 8;       /* DW2 15:8, DW2 7:0 = TT slot */
+constexpr u32 slotTtThinkShift = 16;     /* DW2 17:16 */
+
+/* Endpoint context (xHCI 6.2.3). */
+constexpr u32 epIntervalShift = 16;
+constexpr u32 epCerrShift = 1;
+constexpr u32 epTypeShift = 3;
+constexpr u32 epMpsShift = 16;
+constexpr u32 epTypeControl = 4;
+constexpr u32 epTypeIntIn = 7;
+constexpr u32 epMaxEsitShift = 16;
+
+/* Interrupter 0, relative to the runtime space (xHCI 5.5.2): the first
+ * 0x20 bytes are MFINDEX and reserved. */
 constexpr u32 intrBase = 0x20;
 constexpr u32 intrErstsz = 0x08;
 constexpr u32 intrErstbaLow = 0x10;
@@ -64,37 +113,106 @@ constexpr u32 intrErdpLow = 0x18;
 constexpr u32 intrErdpHigh = 0x1c;
 constexpr u32 erdpEhb = 1u << 3;
 
-/* Sizes: no heap, so every ring is a fixed array. The command ring is
- * re-armed through CRCR after every command; the EP0 ring is linear and
- * large enough for a descriptor dump (R2/R3 will manage it properly). */
-constexpr u32 cmdRingTrbs = 8;
-constexpr u32 ep0RingTrbs = 64;
-constexpr u32 eventRingTrbs = 32;
-/* QEMU's xHCI models 64 slots by default; keep the DCBAAP room for that. */
-constexpr u32 maxSlots = 64;
+/* PORTSC: port enabled (RW1C, writing 1 disables) and the RW1C change
+ * bits 17-23; none of them may be written back as read (xHCI 5.4.8). */
+constexpr u32 portPed = 1u << 1;
+constexpr u32 portChangeBits = 0x7fu << 17;
 
-alignas(64) static struct trb cmdRing[cmdRingTrbs];
-alignas(64) static struct trb ep0Ring[ep0RingTrbs];
+/* Sizes: no heap, so every ring is a fixed array closed by a Link TRB. */
+constexpr u32 cmdRingTrbs = 16;
+constexpr u32 ep0RingTrbs = 32;
+constexpr u32 intRingTrbs = 8;
+constexpr u32 eventRingTrbs = 64;
+constexpr u32 maxScratchpads = 4;
+constexpr u32 pageSize = 4096;
+constexpr u32 devSlots = Xhci::maxDevices + 1; /* slot 0 = scratchpad */
+
+alignas(64) static struct trb cmdRingMem[cmdRingTrbs];
+alignas(64) static struct trb ep0RingMem[devSlots][ep0RingTrbs];
+alignas(64) static struct trb intRingMem[intRingTrbs];
 alignas(64) static struct trb eventRing[eventRingTrbs];
-/* One TRB per interrupt transfer: the ring wraps after every report. */
-alignas(64) static struct trb intRing[1];
-alignas(64) static u32 intEpCtx[8];
-alignas(64) static u64 dcbaa[maxSlots];
-/* Output contexts: 32-byte slot context plus 31 EP contexts of 32 bytes,
- * as the Address Device command writes them back. */
-alignas(64) static u8 outCtx[maxSlots][32 + 31 * 32];
-alignas(64) static u32 eventSegTable[4]; /* one segment: addr lo/hi, size */
-alignas(64) static struct inputContext inputCtx;
+alignas(64) static u64 dcbaa[devSlots];
+/*
+ * Contexts are 32 bytes, or 64 when HCCPARAMS1.CSZ is set (xHCI 6.2.1;
+ * the DWC3 sets it, QEMU does not), so the buffers are sized for 64 and
+ * indexed through ctxWords. Output device context: slot, then DCI 1..31.
+ * Input context (xHCI 6.2.5): input control, slot, then DCI 1..31.
+ */
+constexpr u32 maxCtxWords = 16;
+static u32 ctxWords = 8;
+alignas(64) static u32 outCtx[devSlots][32 * maxCtxWords];
+alignas(64) static u32 eventSegTable[4]; /* addr lo/hi, size, reserved */
+alignas(64) static u32 inputMem[33 * maxCtxWords];
+alignas(64) static u64 scratchpadArray[maxScratchpads];
+alignas(4096) static u8 scratchpads[maxScratchpads][pageSize];
 
-static u64 trbPa(const struct trb *t)
+static u64 pa(const void *p)
 {
-	return (u64)(uintptrT)(const void *)t;
+	return (u64)(uintptrT)p;
 }
 
-/* Builds a control word: type, cycle bit, plus optional extra bits. */
-static u32 trbCtrl(u32 type, u32 extra = 0)
+/* Input context entry: 0 = input control, 1 = slot, 1 + dci = endpoint. */
+static u32 *inCtx(u32 idx)
 {
-	return (type << trbTypeShift) | trbCycle | extra;
+	return &inputMem[idx * ctxWords];
+}
+static u32 *inSlot() { return inCtx(1); }
+static u32 *inEp(u32 dci) { return inCtx(1 + dci); }
+
+/* Output context entry of a slot: 0 = slot, dci = endpoint. */
+static u32 *outEntry(u8 slot, u32 idx)
+{
+	return &outCtx[slot][idx * ctxWords];
+}
+
+static void inputReset()
+{
+	for (u32 i = 0; i < sizeof(inputMem) / 4; i++)
+		inputMem[i] = 0;
+}
+
+static u32 trbType(u32 type)
+{
+	return type << trbTypeShift;
+}
+
+static void zero(void *p, u32 len)
+{
+	volatile u8 *b = static_cast<volatile u8 *>(p);
+	for (u32 i = 0; i < len; i++)
+		b[i] = 0;
+}
+
+void trbRing::reset(struct trb *storage, u32 count)
+{
+	base = storage;
+	n = count;
+	enq = 0;
+	cycle = true;
+	zero(storage, count * sizeof(struct trb));
+}
+
+struct trb *trbRing::push(u64 param, u32 status, u32 control,
+			  bool deferCycle)
+{
+	struct trb *t = &base[enq];
+	bool c = deferCycle ? !cycle : cycle;
+
+	t->param = param;
+	t->status = status;
+	t->control = (control & ~trbCycle) | (c ? trbCycle : 0);
+
+	if (++enq == n - 1) {
+		/* Hand the Link TRB over, then start the next lap. */
+		struct trb *link = &base[enq];
+		link->param = pa(base);
+		link->status = 0;
+		link->control = trbType(trbLink) | trbToggleCycle |
+				(cycle ? trbCycle : 0);
+		enq = 0;
+		cycle = !cycle;
+	}
+	return t;
 }
 
 u32 Xhci::rd32(u32 off) const
@@ -107,63 +225,101 @@ void Xhci::wr32(u32 off, u32 val)
 	*(volatile u32 *)(uintptrT)(regs_ + off) = val;
 }
 
+void Xhci::ringDoorbell(u32 slot, u32 target)
+{
+	*(volatile u32 *)(uintptrT)(doorbell_ + slot * 4) = target;
+}
+
+static bool waitBits(u64 addr, u32 mask, u32 want, u32 ms)
+{
+	u64 end = timerMs() + ms;
+	while ((*(const volatile u32 *)(uintptrT)addr & mask) != want)
+		if (timerMs() > end)
+			return false;
+	return true;
+}
+
 bool Xhci::init(u64 regs)
 {
 	regs_ = regs;
 
-	u32 cap = rd32(capHciVersion);
-	capLen_ = cap & 0xff;
-	u32 hcs1 = rd32(capHcParams1);
+	capLen_ = rd32(capHciVersion) & 0xff;
+	u32 hcs1 = rd32(capHcsParams1);
 	slotCount_ = hcs1 & 0xff;
 	maxPorts_ = (hcs1 >> 24) & 0xff;
-	doorbell_ = regs + rd32(capDbOff);
-	rtOff_ = rd32(capRtsoff);
+	doorbell_ = regs + (rd32(capDbOff) & ~3u);
+	rtOff_ = rd32(capRtsOff) & ~0x1fu;
 
 	if (capLen_ < 0x20 || maxPorts_ == 0 || maxPorts_ > 16 ||
-	    slotCount_ == 0 || slotCount_ > maxSlots) {
+	    slotCount_ == 0) {
 		printf("xhci: implausible caps (caplen %u ports %u slots %u)\n",
 		       capLen_, maxPorts_, slotCount_);
 		return false;
 	}
+	if (slotCount_ > maxDevices)
+		slotCount_ = maxDevices;
 
-	/* Host controller reset; the model clears HCRST itself. */
-	wr32(capLen_ + opUsbcmd, cmdHcRst);
-	for (u32 i = 0; i < 1000000 && rd32(capLen_ + opUsbcmd) & cmdHcRst; i++)
-		;
-	if (rd32(capLen_ + opUsbcmd) & cmdHcRst) {
-		printf("xhci: HCREST did not clear\n");
+	u32 hcc1 = rd32(capHccParams1);
+	ctxWords = (hcc1 & hccCsz) ? 16 : 8;
+	printf("xhci: hccparams1 0x%08x, %u-byte contexts\n", hcc1,
+	       ctxWords * 4);
+
+	u32 op = capLen_;
+
+	/* HCRST is only defined on a halted controller (xHCI 4.2). */
+	wr32(op + opUsbcmd, rd32(op + opUsbcmd) & ~cmdRs);
+	if (!waitBits(regs_ + op + opUsbsts, stsHch, stsHch, 100)) {
+		printf("xhci: controller did not halt\n");
+		return false;
+	}
+	wr32(op + opUsbcmd, cmdHcRst);
+	if (!waitBits(regs_ + op + opUsbcmd, cmdHcRst, 0, 1000) ||
+	    !waitBits(regs_ + op + opUsbsts, stsCnr, 0, 1000)) {
+		printf("xhci: reset did not complete\n");
 		return false;
 	}
 
-	/* Device context base address array (64-byte aligned); each slot
-	 * points at its zeroed output context. */
-	for (u32 i = 0; i < maxSlots; i++)
-		dcbaa[i] = (u64)(uintptrT)outCtx[i];
-	wr32(capLen_ + opDcbaapLow, (u32)(uintptrT)dcbaa);
-	wr32(capLen_ + opDcbaapHigh, 0);
+	/* Scratchpad buffers the controller asks for (xHCI 4.20). */
+	u32 hcs2 = rd32(capHcsParams2);
+	u32 nScratch = (((hcs2 >> 21) & 0x1f) << 5) | ((hcs2 >> 27) & 0x1f);
+	if (nScratch > maxScratchpads || !(rd32(op + opPagesize) & 1)) {
+		printf("xhci: needs %u scratchpads / page size 0x%x, "
+		       "unsupported\n", nScratch, rd32(op + opPagesize));
+		return false;
+	}
+	for (u32 i = 0; i < nScratch; i++)
+		scratchpadArray[i] = pa(scratchpads[i]);
 
-	/* One event ring segment of `eventRingTrbs` TRBs. */
-	u64 segPa = (u64)(uintptrT)eventSegTable;
-	u64 ringPa = trbPa(eventRing);
-	eventSegTable[0] = (u32)ringPa;
-	eventSegTable[1] = (u32)(ringPa >> 32);
+	/* Enable only the slots we have contexts and EP0 rings for. */
+	wr32(op + opConfig, slotCount_);
+	dcbaa[0] = nScratch ? pa(scratchpadArray) : 0;
+	for (u32 i = 1; i < devSlots; i++)
+		dcbaa[i] = pa(outCtx[i]);
+	wr32(op + opDcbaapLow, (u32)pa(dcbaa));
+	wr32(op + opDcbaapHigh, (u32)(pa(dcbaa) >> 32));
+
+	/* Command ring: closed by a Link TRB, RCS = 1. */
+	cmdRing_.reset(cmdRingMem, cmdRingTrbs);
+	wr32(op + opCrcrLow, (u32)pa(cmdRingMem) | crcrRcs);
+	wr32(op + opCrcrHigh, (u32)(pa(cmdRingMem) >> 32));
+
+	/* Event ring: one segment (xHCI 4.9.4). ERSTBA last, it arms it. */
+	zero(eventRing, sizeof(eventRing));
+	evIdx_ = 0;
+	evCycle_ = true;
+	eventSegTable[0] = (u32)pa(eventRing);
+	eventSegTable[1] = (u32)(pa(eventRing) >> 32);
 	eventSegTable[2] = eventRingTrbs;
 	eventSegTable[3] = 0;
 	wr32(rtOff_ + intrBase + intrErstsz, 1);
-	wr32(rtOff_ + intrBase + intrErstbaLow, (u32)segPa);
-	wr32(rtOff_ + intrBase + intrErstbaHigh, (u32)(segPa >> 32));
-	wr32(rtOff_ + intrBase + intrErdpLow, (u32)ringPa | erdpEhb);
-	wr32(rtOff_ + intrBase + intrErdpHigh, (u32)(ringPa >> 32));
+	wr32(rtOff_ + intrBase + intrErdpLow, (u32)pa(eventRing));
+	wr32(rtOff_ + intrBase + intrErdpHigh, (u32)(pa(eventRing) >> 32));
+	wr32(rtOff_ + intrBase + intrErstbaLow, (u32)pa(eventSegTable));
+	wr32(rtOff_ + intrBase + intrErstbaHigh,
+	     (u32)(pa(eventSegTable) >> 32));
 
-	/* Command ring: CRCR low arms, CRCR high loads the ring base. */
-	cmdRing_ = trbPa(cmdRing);
-	wr32(capLen_ + opCrcreLow, (u32)(cmdRing_ & ~0x3full) | (u32)crcreCrr);
-	wr32(capLen_ + opCrcreHigh, (u32)(cmdRing_ >> 32));
-
-	wr32(capLen_ + opUsbcmd, cmdRs);
-	for (u32 i = 0; i < 1000000 && rd32(capLen_ + opUsbsts) & stsHch; i++)
-		;
-	if (rd32(capLen_ + opUsbsts) & stsHch) {
+	wr32(op + opUsbcmd, cmdRs);
+	if (!waitBits(regs_ + op + opUsbsts, stsHch, 0, 100)) {
 		printf("xhci: controller did not start\n");
 		return false;
 	}
@@ -178,181 +334,335 @@ u32 Xhci::portStatus(u32 port) const
 bool Xhci::setPortPower(u32 port)
 {
 	u32 off = capLen_ + opPortBase + (port - 1) * 0x10;
-	u32 sc = rd32(off);
-	if (sc & portPp)
+	if (rd32(off) & portPp)
 		return true;
-	wr32(off, sc | portPp);
-	/* Wait for the power bit to take effect (QEMU never sets LWS). */
-	for (u32 i = 0; i < 1000000; i++)
-		if (rd32(off) & portPp)
-			return true;
-	return false;
+	/* Never write back PED or the RW1C change bits. */
+	wr32(off, portPp);
+	return waitBits(regs_ + off, portPp, portPp, 20);
 }
 
 bool Xhci::resetPort(u32 port)
 {
 	u32 off = capLen_ + opPortBase + (port - 1) * 0x10;
-	wr32(off, rd32(off) | portPr);
-	for (u32 i = 0; i < 1000000; i++)
-		if (!(rd32(off) & portPr))
-			return (rd32(off) & portCcs) != 0;
-	return false;
+	u32 sc = rd32(off);
+
+	wr32(off, (sc & ~(portPed | portChangeBits)) | portPr);
+	/* PR clears and PRC sets when the reset completes (xHCI 4.19.5). */
+	if (!waitBits(regs_ + off, portPr, 0, 500))
+		return false;
+	sc = rd32(off);
+	wr32(off, (sc & ~(portPed | portChangeBits)) | (sc & portChangeBits));
+	return (sc & (portCcs | portPed)) == (portCcs | portPed);
 }
 
-bool Xhci::waitEvent(u32 type, u32 *status, u32 *control, u32 spin)
+bool Xhci::handleEvent()
 {
-	for (u32 i = 0; i < spin; i++) {
-		const struct trb *t = &eventRing[evIdx_];
-		if ((t->control & trbCycle) != (evCycle_ ? 1 : 0))
-			continue;
-		u32 evType = (t->control >> trbTypeShift) & trbTypeMask;
-		if (status)
-			*status = t->status;
-		if (control)
-			*control = t->control;
-		evIdx_++;
-		if (evIdx_ >= eventRingTrbs) {
-			evIdx_ = 0;
-			evCycle_ = !evCycle_;
+	const struct trb *t = &eventRing[evIdx_];
+	u32 control = t->control;
+
+	if ((control & trbCycle) != (evCycle_ ? 1u : 0u))
+		return false;
+
+	u32 status = t->status;
+	u32 type = (control >> trbTypeShift) & trbTypeMask;
+	u8 slot = (u8)(control >> trbSlotShift);
+	u32 cc = status >> 24;
+
+	if (type == evCommandComplete) {
+		cmdDone_ = true;
+		cmdCc_ = cc;
+		cmdSlot_ = slot;
+	} else if (type == evTransfer) {
+		u32 dci = (control >> 16) & 0x1f;
+		if (slot == intSlot_ && dci == intDci_) {
+			intDone_ = true;
+			intCc_ = cc;
+		} else if (dci == 1) {
+			ctrlDone_ = true;
+			ctrlCc_ = cc;
 		}
-		u64 erdp = trbPa(&eventRing[evIdx_]);
-		wr32(rtOff_ + intrBase + intrErdpLow, (u32)erdp | erdpEhb);
-		wr32(rtOff_ + intrBase + intrErdpHigh, (u32)(erdp >> 32));
-		if (evType == type)
-			return true;
 	}
-	return false;
+	/* Port status change events need no action: ports are polled. */
+
+	if (++evIdx_ == eventRingTrbs) {
+		evIdx_ = 0;
+		evCycle_ = !evCycle_;
+	}
+	u64 erdp = pa(&eventRing[evIdx_]);
+	wr32(rtOff_ + intrBase + intrErdpLow, (u32)erdp | erdpEhb);
+	wr32(rtOff_ + intrBase + intrErdpHigh, (u32)(erdp >> 32));
+	return true;
+}
+
+bool Xhci::waitFor(const bool &done, u32 ms)
+{
+	u64 end = timerMs() + ms;
+	while (!done) {
+		if (!handleEvent() && timerMs() > end)
+			return false;
+	}
+	return true;
+}
+
+u32 Xhci::command(u64 param, u32 control, u8 *slotOut)
+{
+	cmdDone_ = false;
+	cmdRing_.push(param, 0, control);
+	ringDoorbell(0, 0);
+	if (!waitFor(cmdDone_, 500))
+		return 0;
+	if (slotOut)
+		*slotOut = cmdSlot_;
+	return cmdCc_;
+}
+
+/* Default EP0 max packet size per speed until the device descriptor says
+ * otherwise (USB 2.0 5.5.3, USB 3.2 9.6.1). */
+static u32 ep0Mps(u32 speed)
+{
+	switch (speed) {
+	case speedHigh: return 64;
+	case speedSuper: return 512;
+	default: return 8;
+	}
 }
 
 u8 Xhci::addressDevice(u32 port)
 {
-	/* Enable a slot: one command TRB, kick, wait for the completion. */
-	wr32(capLen_ + opCrcreLow, (u32)(cmdRing_ & ~0x3full) | (u32)crcreCrr);
-	wr32(capLen_ + opCrcreHigh, (u32)(cmdRing_ >> 32));
-	cmdRing[0] = { 0, 0, trbCtrl(cmdEnableSlot) | trbIoc };
-	*(volatile u32 *)(uintptrT)doorbell_ = 0;
-	u32 status, control;
-	if (!waitEvent(evCommandComplete, &status, &control) ||
-	    (status >> 24) != ccSuccess)
-		return 0;
-	u8 slot = (control >> trbSlotShift) & 0xff;
-	if (!slot)
-		return 0;
+	struct usbAttach at;
+	at.rootPort = port;
+	return addressDevice(at);
+}
 
-	/* Input context: slot on `port` directly under the root hub, EP0 with
-	 * a control endpoint and its own (empty) ring. */
-	inputCtx.ic[0] = 0;
-	inputCtx.ic[1] = 3;
-	inputCtx.slot[0] = 0;        /* no hub in between */
-	inputCtx.slot[1] = port << 16; /* root hub port number */
-	inputCtx.slot[2] = 0;        /* interrupter 0 */
-	inputCtx.slot[3] = 0;
-	u64 ep0RingPa = trbPa(ep0Ring);
-	inputCtx.ep[0] = 0; /* state 0, interval 2^0 */
-	inputCtx.ep[1] = (4 << 3) | (64 << 16); /* ET_CONTROL, MPS 64, mult 0 */
-	inputCtx.ep[2] = (u32)(ep0RingPa & ~0xfull) | 1; /* cycle 1 */
-	inputCtx.ep[3] = (u32)(ep0RingPa >> 32);
-	inputCtx.ep[4] = 0;
-
-	wr32(capLen_ + opCrcreLow, (u32)(cmdRing_ & ~0x3full) | (u32)crcreCrr);
-	wr32(capLen_ + opCrcreHigh, (u32)(cmdRing_ >> 32));
-	cmdRing[0] = { (u64)(uintptrT)&inputCtx, 0,
-		       trbCtrl(cmdAddressDevice) | trbIoc |
-			       (slot << trbSlotShift) };
-	*(volatile u32 *)(uintptrT)doorbell_ = 0;
-	if (!waitEvent(evCommandComplete, &status, &control) ||
-	    (status >> 24) != ccSuccess)
+u8 Xhci::addressDevice(const struct usbAttach &at)
+{
+	u8 slot = 0;
+	u32 cc = command(0, trbType(cmdEnableSlot), &slot);
+	if (cc != ccSuccess || !slot || slot > maxDevices) {
+		/* cc 0 = no completion event (the command ring never ran). */
+		printf("xhci: enable slot: cc %u slot %u usbsts 0x%08x\n", cc,
+		       slot, rd32(capLen_ + opUsbsts));
 		return 0;
+	}
+
+	u32 speed = at.speed ? at.speed
+			     : (portStatus(at.rootPort) & portSpeedMask) >>
+				       portSpeedShift;
+	portSpeed_[slot] = (u8)speed;
+	ep0Ring_[slot].reset(ep0RingMem[slot], ep0RingTrbs);
+	zero(outCtx[slot], sizeof(outCtx[slot]));
+
+	/* Slot context: route, speed, one context entry (EP0), root port,
+	 * and the TT for a low/full-speed device behind a high-speed hub. */
+	inputReset();
+	inCtx(0)[1] = (1u << 0) | (1u << 1); /* add slot + EP0 */
+	u32 *sl = inSlot();
+	sl[0] = (1u << slotEntriesShift) |
+			   (speed << slotSpeedShift) | (at.route & slotRouteMask);
+	sl[1] = at.rootPort << slotRootPortShift;
+	sl[2] = at.ttSlot | ((u32)at.ttPort << slotTtPortShift);
+	u32 *ep0 = inEp(1);
+	ep0[1] = (3u << epCerrShift) | (epTypeControl << epTypeShift) |
+		 (ep0Mps(speed) << epMpsShift);
+	ep0[2] = (u32)pa(ep0RingMem[slot]) | 1; /* DCS = 1 */
+	ep0[3] = (u32)(pa(ep0RingMem[slot]) >> 32);
+	ep0[4] = 8; /* average TRB length, xHCI 4.14.1.1 */
+
+	cc = command(pa(inputMem),
+		     trbType(cmdAddressDevice) | ((u32)slot << trbSlotShift));
+	if (cc != ccSuccess) {
+		printf("xhci: address device slot %u speed %u: cc %u usbsts "
+		       "0x%08x\n",
+		       slot, speed, cc, rd32(capLen_ + opUsbsts));
+		return 0;
+	}
+	/* SET_ADDRESS recovery interval: 2 ms (USB 2.0 9.2.6.3); 10 ms
+	 * leaves margin for slow hubs. */
+	u64 end = timerMs() + 10;
+	while (timerMs() < end) {
+	}
 	return slot;
+}
+
+bool Xhci::setEp0Mps(u8 slot, u16 mps)
+{
+	if (!slot || slot > maxDevices || !mps)
+		return false;
+	inputReset();
+	inCtx(0)[1] = 1u << 1; /* EP0 only */
+	u32 *ep0 = inEp(1);
+	for (u32 i = 0; i < 8; i++)
+		ep0[i] = outEntry(slot, 1)[i];
+	ep0[1] = (ep0[1] & ~(0xffffu << epMpsShift)) | ((u32)mps << epMpsShift);
+	return command(pa(inputMem), trbType(cmdEvaluateContext) |
+					      ((u32)slot << trbSlotShift)) ==
+	       ccSuccess;
+}
+
+bool Xhci::configureHub(u8 slot, u8 ports, bool mtt, u8 ttThink)
+{
+	if (!slot || slot > maxDevices)
+		return false;
+	inputReset();
+	inCtx(0)[1] = 1u << 0; /* slot context only */
+	u32 *sl = inSlot();
+	for (u32 i = 0; i < 8; i++)
+		sl[i] = outEntry(slot, 0)[i];
+	sl[0] = (sl[0] & ~slotMtt) | slotHub | (mtt ? slotMtt : 0);
+	sl[1] = (sl[1] & ~(0xffu << slotNumPortsShift)) |
+		((u32)ports << slotNumPortsShift);
+	if (portSpeed_[slot] == speedHigh)
+		sl[2] = (sl[2] & ~(3u << slotTtThinkShift)) |
+			((u32)(ttThink & 3) << slotTtThinkShift);
+	return command(pa(inputMem), trbType(cmdConfigureEndpoint) |
+					      ((u32)slot << trbSlotShift)) ==
+	       ccSuccess;
+}
+
+u32 Xhci::controlOnce(u8 slot, const u8 setup[8], u8 *buf, u32 len,
+			 bool in)
+{
+	struct trbRing &r = ep0Ring_[slot];
+
+	/* The setup packet travels inline in the parameter field. */
+	u64 setupParam = 0;
+	for (u32 i = 0; i < 8; i++)
+		setupParam |= (u64)setup[i] << (i * 8);
+
+	u32 trt = !len ? trtNoData : (in ? trtIn : trtOut);
+	/* The Setup TRB gets its cycle bit last, so the controller cannot
+	 * start a half-written TD. */
+	struct trb *first =
+		r.push(setupParam, 8,
+		       trbType(trbSetup) | trbIdt | (trt << trbTrtShift), true);
+	if (len)
+		r.push(pa(buf), len, trbType(trbData) | (in ? trbDir : 0));
+	/* Status stage runs opposite to the data stage, IN when there is
+	 * none (USB 2.0 8.5.3). */
+	bool statusIn = !len || !in;
+	r.push(0, 0, trbType(trbStatus) | trbIoc | (statusIn ? trbDir : 0));
+
+	ctrlDone_ = false;
+	first->control ^= trbCycle;
+	ringDoorbell(slot, 1); /* DCI 1 = EP0 */
+
+	if (!waitFor(ctrlDone_, 500))
+		return ccTimeout;
+	return ctrlCc_;
+}
+
+bool Xhci::recoverEp0(u8 slot)
+{
+	u32 state = outEntry(slot, 1)[0] & 7;
+	u32 sel = ((u32)slot << trbSlotShift) | (1u << trbEpShift);
+	if (state == epStateHalted)
+		command(0, trbType(cmdResetEndpoint) | sel);
+	else if (state == epStateRunning)
+		command(0, trbType(cmdStopEndpoint) | sel);
+	/* Skip whatever is left of the failed TD: dequeue = enqueue. */
+	const struct trbRing &r = ep0Ring_[slot];
+	u64 deq = pa(&r.base[r.enq]) | (r.cycle ? 1 : 0);
+	return command(deq, trbType(cmdSetTrDequeue) | sel) == ccSuccess;
 }
 
 bool Xhci::controlTransfer(u8 slot, const u8 setup[8], u8 *buf, u32 len,
 			   bool in)
 {
-	/* EP0 ring is linear here: refuse when it would wrap. */
-	if (ep0Used_ + 3 > ep0RingTrbs)
+	if (!slot || slot > maxDevices || !ep0Ring_[slot].base)
 		return false;
 
-	/* The setup packet travels inline in the TRB parameter field. */
-	u64 setupParam = 0;
+	for (u32 t = 1;; t++) {
+		u32 cc = controlOnce(slot, setup, buf, len, in);
+		if (cc == ccSuccess || cc == ccShortPacket)
+			return true;
+		u32 state = outEntry(slot, 1)[0] & 7;
+		printf("xhci: slot %u req %02x/%02x: cc %u, ep0 state %u, "
+		       "usbsts 0x%08x (try %u)\n",
+		       slot, setup[0], setup[1], cc, state,
+		       rd32(capLen_ + opUsbsts), t);
+		bool ok = recoverEp0(slot);
+		if (!ok || t == ctrlTries ||
+		    (cc != ccTimeout && cc != ccTransactionError &&
+		     cc != ccBabble))
+			return false;
+		u64 end = timerMs() + 10;
+		while (timerMs() < end) {
+		}
+	}
+}
+
+/* Endpoint context Interval: period = 2^Interval x 125 us (xHCI 6.2.3.6).
+ * Full/low speed bInterval counts 1 ms frames, high/super speed is
+ * already an exponent plus one. */
+static u32 xhciInterval(u32 speed, u8 bInterval)
+{
+	if (speed == speedHigh || speed == speedSuper) {
+		u32 e = bInterval ? bInterval - 1u : 0u;
+		return e > 15 ? 15 : e;
+	}
+	u32 frames = bInterval ? bInterval : 1;
+	u32 e = 3; /* 8 x 125 us = 1 ms */
+	while (e < 10 && (1u << (e + 1)) <= frames * 8)
+		e++;
+	return e;
+}
+
+bool Xhci::configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval)
+{
+	if (!slot || slot > maxDevices || !epNum || epNum > 15 || intSlot_)
+		return false;
+	u8 dci = (u8)(epNum * 2 + 1); /* IN endpoints have odd DCIs */
+
+	intRing_.reset(intRingMem, intRingTrbs);
+
+	inputReset();
+	inCtx(0)[1] = (1u << 0) | (1u << dci); /* slot + the endpoint */
+	/* Slot context from the output context, with enough entries. */
+	u32 *sl = inSlot();
 	for (u32 i = 0; i < 8; i++)
-		setupParam |= (u64)setup[i] << (i * 8);
+		sl[i] = outEntry(slot, 0)[i];
+	u32 entries = (sl[0] & slotEntriesMask) >> slotEntriesShift;
+	if (entries < dci)
+		sl[0] = (sl[0] & ~slotEntriesMask) |
+			((u32)dci << slotEntriesShift);
 
-	u32 extra = in ? trbDir : 0;
-	ep0Ring[ep0Used_].param = setupParam;
-	ep0Ring[ep0Used_].status = 8;
-	ep0Ring[ep0Used_].control = trbCtrl(trbSetup) | trbIdt;
-	ep0Ring[ep0Used_ + 1].param = (u64)(uintptrT)buf;
-	ep0Ring[ep0Used_ + 1].status = len;
-	ep0Ring[ep0Used_ + 1].control = trbCtrl(trbData, extra);
-	ep0Ring[ep0Used_ + 2].param = 0;
-	ep0Ring[ep0Used_ + 2].status = 0;
-	ep0Ring[ep0Used_ + 2].control = trbCtrl(trbStatus, trbIoc);
-	ep0Used_ += 3;
+	u32 *ep = inEp(dci);
+	ep[0] = xhciInterval(portSpeed_[slot], bInterval) << epIntervalShift;
+	ep[1] = (3u << epCerrShift) | (epTypeIntIn << epTypeShift) |
+		((u32)mps << epMpsShift);
+	ep[2] = (u32)pa(intRingMem) | 1; /* DCS = 1 */
+	ep[3] = (u32)(pa(intRingMem) >> 32);
+	ep[4] = mps | ((u32)mps << epMaxEsitShift); /* avg TRB, max ESIT */
 
-	/* Doorbell for EP0 of this slot. */
-	*(volatile u32 *)(uintptrT)(doorbell_ + slot * 4) = 1;
-
-	u32 status, control;
-	if (!waitEvent(evTransfer, &status, &control))
+	u32 cc = command(pa(inputMem), trbType(cmdConfigureEndpoint) |
+						 ((u32)slot << trbSlotShift));
+	if (cc != ccSuccess) {
+		printf("xhci: Configure Endpoint failed, cc %u\n", cc);
 		return false;
-	if ((status >> 24) != ccSuccess ||
-	    ((control >> trbSlotShift) & 0xff) != slot)
-		return false;
+	}
+	intSlot_ = slot;
+	intDci_ = dci;
+	intArmed_ = false;
 	return true;
 }
 
-bool Xhci::interruptIn(u8 slot, u8 epIndex, u16 mps, u8 *buf, u32 len,
-		       u32 spin)
+bool Xhci::pollInterruptIn(u8 *buf, u32 len)
 {
-	if (!intEpReady_) {
-		/* EP context: interrupt IN, running, interval 8 x 125 us,
-		 * pointing at the single-TRB ring with cycle bit 1. */
-		u64 ringPa = trbPa(intRing);
-		intEpCtx[0] = epStateRunning | (8 << epIntervalShift);
-		intEpCtx[1] = (epTypeIntIn << 3) | ((u32)mps << 16);
-		intEpCtx[2] = (u32)(ringPa & ~0xfull) | 1;
-		intEpCtx[3] = (u32)(ringPa >> 32);
-		intEpCtx[4] = intEpCtx[5] = intEpCtx[6] = intEpCtx[7] = 0;
+	if (!intSlot_)
+		return false;
 
-		wr32(capLen_ + opCrcreLow,
-		     (u32)(cmdRing_ & ~0x3full) | (u32)crcreCrr);
-		wr32(capLen_ + opCrcreHigh, (u32)(cmdRing_ >> 32));
-		cmdRing[0] = {
-			(u64)(uintptrT)intEpCtx, 0,
-			trbCtrl(cmdConfigureEndpoint) | trbIoc |
-				(slot << trbSlotShift)
-		};
-		*(volatile u32 *)(uintptrT)doorbell_ = 0;
-		u32 status, control;
-		bool cmdOk = waitEvent(evCommandComplete, &status, &control, spin);
-		// Debug: record Configure Endpoint result
-		extern u32 gDbgCfgEpResult;
-		gDbgCfgEpResult = cmdOk ? ((status >> 24) == ccSuccess ? 1 : 2) : 3;
-		if (!cmdOk || (status >> 24) != ccSuccess)
-			return false;
-		intEpReady_ = true;
-		intCycle_ = true;
+	if (!intArmed_) {
+		intDone_ = false;
+		intRing_.push(pa(buf), len,
+			      trbType(trbNormal) | trbIsp | trbIoc);
+		ringDoorbell(intSlot_, intDci_);
+		intArmed_ = true;
 	}
 
-	/* Arm one transfer: a single-TRB ring flips cycle on every wrap.
-	 * Build control word manually (trbCtrl always sets cycle bit, but we
-	 * need to control it via intCycle_). */
-	intRing[0].param = (u64)(uintptrT)buf;
-	intRing[0].status = len;
-	intRing[0].control =
-		(trbData << trbTypeShift) | trbDir | trbIoc |
-		(intCycle_ ? trbCycle : 0);
-	*(volatile u32 *)(uintptrT)(doorbell_ + slot * 4) = 1 << epIndex;
-
-	u32 status, control;
-	if (!waitEvent(evTransfer, &status, &control, spin))
+	while (handleEvent())
+		;
+	if (!intDone_)
 		return false;
-	if ((status >> 24) != ccSuccess)
-		return false;
-	if (((control >> trbSlotShift) & 0xff) != slot ||
-	    ((control >> 16) & 0xff) != epIndex)
-		return false;
-	intCycle_ = !intCycle_;
-	return true;
+	intArmed_ = false;
+	return intCc_ == ccSuccess || intCc_ == ccShortPacket;
 }

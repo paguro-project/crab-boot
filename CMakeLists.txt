@@ -75,11 +75,15 @@ add_custom_command(
 )
 
 set(CRAB_FONT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts)
+# Console face size. The M1 panel is 2560x1600 at ~227 dpi: 20 px gives
+# ~176 x 59 cells next to the logo, 18 px ~192 x 66. The console holds at
+# most 224 columns (src/console/console.cpp), i.e. 10 px cells (~16 px).
+set(CRAB_CONSOLE_FONT_PX 20 CACHE STRING "Console font size in pixels (Fira Code)")
 set(CRAB_FACES
   # name       font file             px  characters ("" = printable ASCII)
   "faceTitle|FiraSans-Medium.ttf|72|abcdefghijklmnopqrstuvwxyz-"
   "faceText|FiraSans-Regular.ttf|30|"
-  "faceMono|FiraCode-Regular.ttf|26|"
+  "faceMono|FiraCode-Regular.ttf|${CRAB_CONSOLE_FONT_PX}|"
 )
 set(CRAB_FACE_SOURCES)
 foreach(spec IN LISTS CRAB_FACES)
@@ -149,6 +153,7 @@ add_executable(crab-boot
   # mach: Apple Silicon machine layer
   src/mach/adt.cpp
   src/mach/fb.cpp
+  src/mach/gpio.cpp
   src/mach/wdt.cpp
   # console and boot screen
   src/console/console.cpp
@@ -160,12 +165,16 @@ add_executable(crab-boot
   # drivers: internal input stack (SPI HID over SIO)
   src/drivers/dart.cpp
   src/drivers/sio.cpp
+  src/drivers/pmgr.cpp
   src/drivers/spiHid.cpp
   src/drivers/hid.cpp
   src/drivers/input.cpp
   src/drivers/keymap.cpp
   # drivers: xHCI host (USB ports)
   src/drivers/xhci.cpp
+  src/drivers/usbhost.cpp
+  src/drivers/i2c.cpp
+  src/drivers/hpm.cpp
   # generated: logo and font atlases
   ${CRAB_LOGO_SRC}
   ${CRAB_FACE_SOURCES}
