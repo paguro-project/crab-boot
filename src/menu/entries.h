@@ -23,6 +23,7 @@ enum class EntryKind : u8 {
 
 struct bootEntry {
 	EntryKind kind;
+	u32 ref; /* kernel: index in driveView::kernels */
 	char title[64];
 	char detail[96]; /* where it was found, short: shown under the icon */
 };

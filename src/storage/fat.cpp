@@ -367,6 +367,58 @@ u32 fatRead(const struct fatVolume &v, const struct fatEntry &f, u32 off,
 	return done;
 }
 
+/* One run of the file: `bytes` at partition offset `off` into dst. */
+static bool readRun(const struct fatVolume &v, u64 off, u8 *dst, u32 bytes)
+{
+	u32 bs = v.blockSize;
+	if (off % bs) /* not block-aligned: byte reads through the cache */
+		return readBytes(v, off, dst, bytes);
+	u32 whole = bytes / bs;
+	if (whole) {
+		if (off + (u64)whole * bs > v.bytes ||
+		    !v.read(v.ctx, v.first + off / bs, whole, dst))
+			return false;
+		/* The cache may hold a block this read went past. */
+		cacheLba = ~0ull;
+	}
+	u32 tail = bytes % bs;
+	return !tail || readBytes(v, off + (u64)whole * bs,
+				  dst + (u64)whole * bs, tail);
+}
+
+bool fatReadAll(const struct fatVolume &v, const struct fatEntry &f,
+		u8 *dst, fatProgressFn progress, void *user)
+{
+	if (f.dir)
+		return false;
+	u32 left = f.size, done = 0;
+	u32 c = f.cluster;
+	/* A run is at most 4 MiB, so progress is reported along the way. */
+	const u32 runMax = (4u << 20) / v.clusterBytes ? (4u << 20) / v.clusterBytes : 1;
+	for (u32 hops = 0; left && c && hops < v.clusters;) {
+		u32 first = c, n = 1;
+		u32 next = nextCluster(v, c);
+		hops++;
+		while (next == c + 1 && (u64)n * v.clusterBytes < left &&
+		       n < runMax) {
+			c = next;
+			n++;
+			next = nextCluster(v, c);
+			hops++;
+		}
+		u64 runBytes = (u64)n * v.clusterBytes;
+		u32 bytes = runBytes < left ? (u32)runBytes : left;
+		if (!readRun(v, clusterOff(v, first), dst + done, bytes))
+			return false;
+		done += bytes;
+		left -= bytes;
+		if (progress)
+			progress(user, done, f.size);
+		c = next;
+	}
+	return left == 0;
+}
+
 const char *fatStatusName(FatStatus s)
 {
 	switch (s) {

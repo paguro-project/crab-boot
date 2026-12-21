@@ -393,8 +393,13 @@ static void select(u32 i)
 	drawTile(i);
 }
 
-/* Enter, Continue or a second click: say what the entry is. Nothing is
- * loaded yet. */
+void menuNotice(bool warn, const char *l1, const char *l2)
+{
+	setNotice(warn, l1, l2);
+}
+
+/* Enter, Continue or a second click: start the kernel, or explain how
+ * macOS starts. */
 static void activate(u32 i)
 {
 	if (i >= m.shown)
@@ -408,8 +413,10 @@ static void activate(u32 i)
 			  "until Startup Options appear.");
 		return;
 	}
-	snprintf(l1, sizeof(l1), "Selected: %s", e.title);
-	setNotice(false, l1, "Starting a kernel is not implemented yet.");
+	snprintf(l1, sizeof(l1), "Starting %s...", e.title);
+	setNotice(false, l1, "");
+	if (m.hooks->boot)
+		m.hooks->boot(e.ref);
 }
 
 static void rescan(void)

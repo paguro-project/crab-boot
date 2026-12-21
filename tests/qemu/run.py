@@ -363,7 +363,16 @@ def make_gpt_disk(size, parts=None):
         parts = [(GPT_ESP, 2048, 2048 + 4095, "EFI system"),
                  (GPT_LINUX, 2048 + 4096, -1, "Linux root")]
     contents = {}
-    if parts == "bls":
+    if isinstance(parts, dict):
+        # One FAT32 ESP holding `parts` ({path: bytes}), the rest Linux.
+        esp_first = 2048
+        esp_n = max(40 << 11, -(-sum(len(d) for d in parts.values())
+                                // 512) + (16 << 11))
+        files = parts
+        parts = [(GPT_ESP, esp_first, esp_first + esp_n - 1, "EFI system"),
+                 (GPT_LINUX, esp_first + esp_n, -1, "Linux root")]
+        contents[esp_first] = make_fat(esp_n * 512, files, 32)
+    elif parts == "bls":
         # ESP: FAT32 with BLS entries; XBOOTLDR: FAT16, kernels by name.
         esp_first, esp_n = 2048, 40 << 11
         xb_first, xb_n = esp_first + esp_n, 8 << 11
@@ -405,6 +414,47 @@ def make_gpt_disk(size, parts=None):
     for lba, data in contents.items():
         disk[lba * bs:lba * bs + len(data)] = data
     return disk
+
+
+QEMU_MACHINE = ("virt,virtualization=on,gic-version=3,"
+                "highmem-ecam=off,highmem-mmio=off")
+
+
+def find_kernel():
+    d = ROOT
+    while d != os.path.dirname(d):
+        k = os.path.join(d, "build", "kernel", "Image")
+        if os.path.exists(k):
+            return k
+        d = os.path.dirname(d)
+    return None
+
+
+def boot_files(args, tmp):
+    """ESP content for --boot-test: the Image, QEMU's virt device tree
+    (dumped with the same machine options) and a BLS entry naming them."""
+    kernel = args.kernel or find_kernel()
+    if not kernel or not os.path.exists(kernel):
+        sys.exit("boot-test: no kernel Image (tools/kernel/build.sh, or "
+                 "--kernel)")
+    dtb = os.path.join(tmp, "virt.dtb")
+    subprocess.run(["qemu-system-aarch64", "-M",
+                    QEMU_MACHINE + f",dumpdtb={dtb}", "-cpu", "max",
+                    "-smp", "1", "-m", "1G", "-display", "none"],
+                   check=True, capture_output=True)
+    with open(kernel, "rb") as f:
+        image = f.read()
+    with open(dtb, "rb") as f:
+        dtb_data = f.read()
+    conf = (b"title      Paguro Linux (QEMU)\n"
+            b"version    test\n"
+            b"linux      /paguro/Image\n"
+            b"devicetree /paguro/virt.dtb\n"
+            b"options    console=ttyAMA0 earlycon=pl011,0x9000000 "
+            b"panic=-1\n")
+    return {"/loader/entries/paguro.conf": conf,
+            "/paguro/Image": image,
+            "/paguro/virt.dtb": dtb_data}
 
 
 def build_stub(tmp, bar_pa=None):
@@ -483,6 +533,16 @@ def main():
                          "disk without a GPT on the same hub port, press "
                          "R, then put the GPT disk back and press R again; "
                          "each R must change the panel")
+    ap.add_argument("--boot-test", action="store_true",
+                    help="E5: put the test kernel (--kernel) and QEMU's own "
+                         "virt device tree on the drive's ESP with a BLS "
+                         "entry, press Enter in the menu and wait for the "
+                         "kernel's /init banner on the serial port")
+    ap.add_argument("--boot-timeout", type=float, default=120,
+                    help="seconds --boot-test waits for the banner")
+    ap.add_argument("--kernel", default=None,
+                    help="arm64 Image for --boot-test (default: "
+                         "build/kernel/Image above this checkout)")
     ap.add_argument("--bls", action="store_true",
                     help="put FAT32 (ESP, Boot Loader Specification "
                          "entries) and FAT16 (XBOOTLDR, kernels by name) "
@@ -495,7 +555,7 @@ def main():
                     help="corrupt the primary GPT header (crab-boot must "
                          "fall back to the backup) or both copies")
     args = ap.parse_args()
-    if args.menu_test or args.swap_test:
+    if args.menu_test or args.swap_test or args.boot_test:
         args.scenario = "menu"
     if args.mouse_test and args.scenario != "usb":
         args.scenario = "usb"
@@ -510,6 +570,7 @@ def main():
         sys.exit(f"{image} not found: build first (cmake --build --preset default)")
 
     with tempfile.TemporaryDirectory() as tmp:
+        serial_log = os.path.join(tmp, "serial.log")
         with_xhci = args.scenario in ("usb", "menu")
         stub = build_stub(tmp, XHCI_BAR_PA if with_xhci else None)
         adt = fake_adt(with_xhci)
@@ -540,11 +601,11 @@ def main():
             # recent QEMU; the stub's ECAM base and BAR address assume the
             # legacy layout.
             "qemu-system-aarch64",
-            "-M", "virt,virtualization=on,gic-version=3,"
-                  "highmem-ecam=off,highmem-mmio=off",
+            "-M", QEMU_MACHINE,
             "-cpu", "max", "-smp", "1", "-m", "1G",
             "-display", "cocoa" if args.gui else "none",
-            "-serial", "null", "-monitor", "stdio",
+            "-serial", f"file:{serial_log}" if args.boot_test else "null",
+            "-monitor", "stdio",
             "-device", f"loader,file={image},addr={IMAGE_PA:#x},force-raw=on",
             "-device", f"loader,file={ba_path},addr={BOOT_ARGS_PA:#x},force-raw=on",
             "-device", f"loader,file={adt_path},addr={ADT_PA:#x},force-raw=on",
@@ -553,8 +614,12 @@ def main():
         if with_xhci:
             # qemu-xhci on the virt PCIe root; the stub assigns its BAR0.
             usb_disk = os.path.join(tmp, "usb.bin")
-            disk = (make_gpt_disk(64 << 20, "bls") if args.bls
-                    else make_gpt_disk(8 << 20))
+            if args.boot_test:
+                disk = make_gpt_disk(160 << 20, boot_files(args, tmp))
+            elif args.bls:
+                disk = make_gpt_disk(64 << 20, "bls")
+            else:
+                disk = make_gpt_disk(8 << 20)
             if args.gpt_damage != "none":
                 disk[512 + 40] ^= 0xFF  # primary: header CRC fails
             if args.gpt_damage == "both":
@@ -651,6 +716,62 @@ def main():
             if frames["wheel-down"] == frames["wheel-up"]:
                 sys.exit("mouse-test: FAILED, the wheel-down did not scroll")
             print("mouse-test: OK")
+            return
+        if args.boot_test:
+            stem, ext = os.path.splitext(out_png)
+            time.sleep(args.boot_wait)
+
+            def bmon(cmd, settle=1.0):
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+                time.sleep(settle)
+
+            def bshot(tag):
+                raw = os.path.join(tmp, f"boot-{tag}.raw")
+                bmon(f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw}\"")
+                for _ in range(50):
+                    if (os.path.exists(raw) and
+                            os.path.getsize(raw) >= FB_STRIDE * FB_H):
+                        break
+                    time.sleep(0.2)
+                if os.path.exists(raw):
+                    with open(raw, "rb") as f:
+                        data = f.read()
+                    write_png(f"{stem}-{tag}{ext}", data, FB_W, FB_H,
+                              FB_STRIDE)
+                    print(f"framebuffer: {stem}-{tag}{ext}")
+
+            bshot("menu")
+            bmon(f"sendkey ret {args.key_hold_ms}", 0.5)
+            want = b"Paguro: Linux"
+            deadline = time.time() + args.boot_timeout
+            log = b""
+            while time.time() < deadline:
+                if os.path.exists(serial_log):
+                    with open(serial_log, "rb") as f:
+                        log = f.read()
+                    if want in log or b"Kernel panic" in log:
+                        break
+                time.sleep(1)
+            time.sleep(2)
+            with open(serial_log, "rb") as f:
+                log = f.read()
+            bshot("after")
+            bmon("info registers", 0.5)
+            bmon("quit", 0)
+            p.communicate(timeout=60)
+            with open(f"{stem}-serial.log", "wb") as f:
+                f.write(log)
+            print(f"serial: {stem}-serial.log")
+            for line in log.decode(errors="replace").splitlines():
+                if ("Linux version" in line or "Machine model" in line
+                        or "Kernel command line" in line or "Paguro" in line
+                        or "model:" in line or "panic" in line.lower()):
+                    print("  " + line.strip())
+            if want not in log:
+                sys.exit("boot-test: FAILED, no /init banner on the serial "
+                         "port")
+            print("boot-test: OK")
             return
         if args.swap_test:
             stem, ext = os.path.splitext(out_png)

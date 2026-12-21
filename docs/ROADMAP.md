@@ -40,7 +40,7 @@ reference with file:line citations):
 | E3 | GPT: protective MBR, header and entry-array CRC32, backup header when the primary is damaged | done, j313 |
 | E3b | Hub robustness: reset recovery and retries, long connect wait (USB 3 drive falling back to USB 2), R re-checks hub ports (unplug, swap); USB topology in the menu when no drive is found | done, j313 (`--swap-test`, `--no-drive`) |
 | E4 | FAT12/16/32 read-only with long names; Boot Loader Specification type #1 entries (`/loader/entries/NAME.conf` on ESP/XBOOTLDR/basic data partitions: title, version, sort-key, linux, initrd, devicetree, options, architecture), kernel file checked; `Image*`/`vmlinuz*` in `/` and `/boot` when a partition has no entries; systemd-boot order; per-partition notice when nothing is found | done in QEMU (`--bls`) |
-| E5 | Load the selected kernel (and initrd, device tree) from the drive and start it | — |
+| E5 | Start the selected kernel: Image (header checked), device tree and optional initrd read from its FAT partition straight to their place above topOfKernelData (USB reads in 4 MiB runs, progress in the menu); memory, reservation, /chosen bootargs/initrd and simple-framebuffer set in the device tree; `maxcpus=1 pd_ignore_unused clk_ignore_unused` added when missing; xHCI halted and reset; arm64 booting.rst entry | done in QEMU (`--boot-test`: mainline 7.4 to its busybox /init) |
 
 macOS is never started by crab-boot: the unmodified system only boots
 through Apple's chain, and crab-boot does not write the NVRAM to ask iBoot

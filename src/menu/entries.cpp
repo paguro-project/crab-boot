@@ -11,12 +11,13 @@
 #include "string.h"
 
 static void add(struct bootScan &out, EntryKind kind, const char *title,
-		const char *detail)
+		const char *detail, u32 ref = 0)
 {
 	if (out.count >= bootMaxEntries)
 		return;
 	struct bootEntry &e = out.entries[out.count++];
 	e.kind = kind;
+	e.ref = ref;
 	snprintf(e.title, sizeof(e.title), "%s", title);
 	snprintf(e.detail, sizeof(e.detail), "%s", detail);
 }
@@ -78,7 +79,7 @@ static void driveNotice(struct bootScan &out, const struct driveView *d,
 		else
 			snprintf(detail, sizeof(detail), "Part. %u, %s", k.part,
 				 base);
-		add(out, EntryKind::kernel, k.title, detail);
+		add(out, EntryKind::kernel, k.title, detail, i);
 	}
 	const char *table = d->table->backup ? " (backup table)" : "";
 	if (!n) {
@@ -96,7 +97,7 @@ static void driveNotice(struct bootScan &out, const struct driveView *d,
 		 "External Drive %s %s, %s%s: %u kernel%s", d->vendor,
 		 d->product, size, table, n, n == 1 ? "" : "s");
 	snprintf(out.hint, sizeof(out.hint),
-		 "Starting a kernel is not implemented yet.");
+		 "Choose one and press Enter or Continue to start it.");
 }
 
 void bootScanRun(struct bootScan &out, bool demo,

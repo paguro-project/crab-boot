@@ -32,6 +32,8 @@ scripts/config \
     -e ARCH_APPLE \
     -e DRM -e DRM_SIMPLEDRM -e DRM_FBDEV_EMULATION \
     -e FRAMEBUFFER_CONSOLE -e FRAMEBUFFER_CONSOLE_DETECT_PRIMARY \
+    -e FONTS -e FONT_8x16 \
+    --keep-case -e FONT_TER16x32 \
     -e SERIAL_SAMSUNG -e SERIAL_SAMSUNG_CONSOLE \
     -e BLK_DEV_INITRD \
     --set-str INITRAMFS_SOURCE "/build/initramfs" \

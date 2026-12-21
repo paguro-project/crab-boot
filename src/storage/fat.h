@@ -62,6 +62,18 @@ bool fatLookup(const struct fatVolume &v, const char *path,
 u32 fatRead(const struct fatVolume &v, const struct fatEntry &f, u32 off,
 	    u8 *buf, u32 len);
 
+/* Progress of fatReadAll: bytes done so far, of the file size. */
+using fatProgressFn = void (*)(void *user, u32 done, u32 total);
+
+/*
+ * Reads all of file `f` into `dst` (f.size bytes). Runs of consecutive
+ * clusters are read as large device reads straight into `dst` (the
+ * caller's memory must be a valid DMA target); unaligned pieces go
+ * through the block cache. False on an I/O error or a short chain.
+ */
+bool fatReadAll(const struct fatVolume &v, const struct fatEntry &f,
+		u8 *dst, fatProgressFn progress, void *user);
+
 const char *fatStatusName(FatStatus s);
 
 /* ASCII case-insensitive compare, as FAT names match. */

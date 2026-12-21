@@ -33,7 +33,7 @@ static int findMemoryNode(void *fdt)
 	if (node >= 0)
 		return node;
 	/* Fall back to any node with deviceType = "memory". */
-	return fdt_node_offset_by_prop_value(fdt, -1, "deviceType", "memory",
+	return fdt_node_offset_by_prop_value(fdt, -1, "device_type", "memory",
 					     sizeof("memory"));
 }
 
@@ -83,11 +83,11 @@ int dtPrepare(void *fdt, const struct dtParams *p, const char **where)
 			return r;
 	}
 
-	if (p->fbBase && p->fbSize) {
-		*where = "framebuffer node";
-		node = fdt_path_offset(fdt, "/chosen/framebuffer@0");
-		if (node < 0)
-			return node;
+	/* A device tree without the node (QEMU virt) gets no framebuffer. */
+	node = p->fbBase && p->fbSize
+		       ? fdt_path_offset(fdt, "/chosen/framebuffer@0")
+		       : -FDT_ERR_NOTFOUND;
+	if (node >= 0) {
 		*where = "framebuffer reg";
 		r = setReg(fdt, node, p->fbBase, p->fbSize);
 		if (r < 0)

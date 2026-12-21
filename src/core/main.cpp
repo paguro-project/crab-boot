@@ -25,6 +25,7 @@
 #include "usbhost.h"
 #include "usbStorage.h"
 #include "gpt.h"
+#include "linux.h"
 #include "bls.h"
 #include "fat.h"
 #include "entries.h"
@@ -37,7 +38,7 @@
  * between uncommitted iterations, the tag does. Lets a photo of the panel
  * identify the running image (b17 = i2c + CD3217 USB-C controller woken
  * to S0 before the USB bring-up). */
-static constexpr const char *crabBuildTag = "b34";
+static constexpr const char *crabBuildTag = "b35";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -1729,6 +1730,78 @@ static const char *usbReason(void)
 	return buf;
 }
 
+/* Loading progress in the menu's notice, about every 4 MiB. */
+static const char *gBootTitle;
+
+static void bootStatus(const char *what, u32 done, u32 total)
+{
+	char l1[96], l2[96];
+	snprintf(l1, sizeof(l1), "Loading %s", gBootTitle);
+	snprintf(l2, sizeof(l2), "%s: %u of %u KiB", what, done >> 10,
+		 total >> 10);
+	menuNotice(false, l1, l2);
+}
+
+/*
+ * E5: start kernel `ref` of the last scan. Reads its files from the
+ * drive (read-only), prepares the device tree, stops the USB host and
+ * enters the kernel. Returns only on failure, after saying why.
+ */
+static void menuBoot(u32 ref)
+{
+	if (gMenuDemo || ref >= gKernelCount) {
+		menuNotice(true, "This is a demo entry.",
+			   "Only kernels found on the drive can start.");
+		return;
+	}
+	const struct blsEntry &e = gKernels[ref];
+	gBootTitle = e.title;
+	char l1[96];
+	snprintf(l1, sizeof(l1), "Could not start %s:", e.title);
+	if (e.missing) {
+		menuNotice(true, l1, "its kernel file is not on the drive.");
+		return;
+	}
+	if (!gDrive.ready()) {
+		menuNotice(true, l1, "the drive is gone (press R).");
+		return;
+	}
+	const struct gptPart *part = nullptr;
+	for (u32 k = 0; k < gGpt.count && !part; k++)
+		if (gGpt.parts[k].index == e.part)
+			part = &gGpt.parts[k];
+	struct fatVolume v;
+	const struct usbStorageInfo &i = gDrive.info();
+	if (!part || fatMount(v, driveRead, &gDrive, i.blockSize,
+			      part->firstLba,
+			      part->lastLba - part->firstLba + 1) !=
+			     FatStatus::ok) {
+		menuNotice(true, l1, "its partition cannot be read (press R).");
+		return;
+	}
+
+	struct linuxLayout l;
+	const char *err = nullptr;
+	if (!linuxLoad(gBootArgs, (u64)(uintptrT)__stack_top, v, e, l,
+		       bootStatus, &err)) {
+		menuNotice(true, l1, err);
+		return;
+	}
+	printf("e5: kernel 0x%llx (%llu KiB) dtb 0x%llx initrd 0x%llx "
+	       "(%llu KiB), reserved 0x%llx+0x%llx\n",
+	       l.kernel, l.kernelSize >> 10, l.dtb, l.initrd,
+	       l.initrdSize >> 10, l.rsvBase, l.rsvSize);
+
+	char l2[96];
+	snprintf(l1, sizeof(l1), "Starting %s", e.title);
+	snprintf(l2, sizeof(l2), "%s", linuxBootArgs());
+	menuNotice(false, l1, l2);
+	/* Nothing of crab-boot may run or DMA once Linux owns the RAM. */
+	if (gUsb)
+		gUsb->shutdown();
+	linuxStart(l);
+}
+
 static void menuScan(struct bootScan &out)
 {
 	struct driveView view;
@@ -1798,13 +1871,15 @@ static void openMenu(const struct bootArgs *ba)
 	gMenuDemo = cmdlineHas(ba, "crab-menu-demo");
 	static char version[64];
 	snprintf(version, sizeof(version), "%s %s", crabVersion, crabBuildTag);
-	static const struct menuHooks hooks = { pumpInput, menuScan };
+	static const struct menuHooks hooks = { pumpInput, menuScan,
+						menuBoot };
 	menuRun(version, hooks, gTrackpad || gMouse.ep >= 0);
 }
 
 extern "C" void crabMain(const struct bootArgs *ba, u64 loadBase)
 {
 	gLoadBase = loadBase;
+	gBootArgs = ba; /* the menu's kernel start needs RAM and video */
 	fbMark(3, ba); /* checkpoint 3: in C++ */
 
 	/* Stop the watchdogs first: anything slow below would get us reset. */

@@ -26,3 +26,23 @@ docker run --rm \
     -v "$OUT":/out \
     -v paguro-kernel-tree:/build \
     paguro-kernel-build sh /recipe/build-in-container.sh
+
+# Stage the EFI partition content for install-esp.sh: a Boot Loader
+# Specification entry naming the kernel and the j313 device tree.
+# crab-boot adds maxcpus=1 pd_ignore_unused clk_ignore_unused itself.
+ESP="$OUT/esp"
+rm -rf "$ESP"
+mkdir -p "$ESP/loader/entries" "$ESP/paguro"
+cp -X "$OUT/Image" "$OUT/t8103-j313.dtb" "$ESP/paguro/"
+printf 'timeout 5\n' > "$ESP/loader/loader.conf"
+cat > "$ESP/loader/entries/paguro.conf" <<CONF
+# Paguro test kernel, built by crab-boot tools/kernel/build.sh
+# ($(cut -c1-12 "$OUT/source"), busybox initramfs built in).
+title      Paguro Linux
+version    $(cat "$OUT/release")
+sort-key   paguro
+linux      /paguro/Image
+devicetree /paguro/t8103-j313.dtb
+options    console=tty0 loglevel=7 fbcon=font:TER16x32
+CONF
+echo "staged $ESP (install: sudo sh tools/kernel/install-esp.sh <EFI partition>)"

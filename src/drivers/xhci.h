@@ -91,6 +91,10 @@ public:
 	 * ring, the device context base address array and the command ring.
 	 * `regs` is the physical base of the xHCI register window. */
 	bool init(u64 regs);
+	/* Before handing the machine over (Linux): stop the schedule and
+	 * reset the controller, so nothing is DMAed into crab-boot's rings
+	 * once that memory belongs to the kernel (xHCI 4.2, 5.4.1). */
+	bool shutdown();
 
 	u32 maxPorts() const { return maxPorts_; }
 	u32 slotCount() const { return slotCount_; }

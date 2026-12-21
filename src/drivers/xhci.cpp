@@ -250,6 +250,19 @@ static bool waitBits(u64 addr, u32 mask, u32 want, u32 ms)
 	return true;
 }
 
+bool Xhci::shutdown()
+{
+	if (!regs_)
+		return true;
+	u32 op = capLen_;
+	wr32(op + opUsbcmd, rd32(op + opUsbcmd) & ~cmdRs);
+	if (!waitBits(regs_ + op + opUsbsts, stsHch, stsHch, 100))
+		return false;
+	wr32(op + opUsbcmd, cmdHcRst);
+	return waitBits(regs_ + op + opUsbcmd, cmdHcRst, 0, 1000) &&
+	       waitBits(regs_ + op + opUsbsts, stsCnr, 0, 1000);
+}
+
 bool Xhci::init(u64 regs)
 {
 	regs_ = regs;
