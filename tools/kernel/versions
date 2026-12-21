@@ -1,0 +1,12 @@
+# Sources of the Paguro kernel image. Updating the kernel or BusyBox is
+# editing one line here and running tools/kernel/build.sh again; the
+# Paguro drivers (paguro/) and options (paguro.config) apply on top.
+# Environment variables of the same name override these.
+
+# Linux: any commit of the mainline tree (7.4-rc7 here).
+LINUX_URL=https://github.com/torvalds/linux.git
+LINUX_COMMIT=d74658b96e25068f71203c4be3d2c2c827f8b10c
+
+# BusyBox: release tarball and its published sha256.
+BUSYBOX_VERSION=1.37.0
+BUSYBOX_SHA256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4

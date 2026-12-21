@@ -37,7 +37,7 @@ if(NOT start EQUAL 0)
   message(FATAL_ERROR "check: _start is at ${start}, expected 0")
 endif()
 
-symbol_value(exception_vectors vec)
+symbol_value(exceptionVectors vec)
 math(EXPR rem "${vec} % 2048")
 if(NOT rem EQUAL 0)
   message(FATAL_ERROR "check: exception vectors at ${vec} are not 2 KiB aligned")

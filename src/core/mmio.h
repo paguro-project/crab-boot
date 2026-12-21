@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0
+#pragma once
+
+#include "types.h"
+
+/*
+ * MMIO accessors. With the MMU off every access is Device memory
+ * (nGnRnE), so registers and DMA rings need no cache maintenance; the
+ * barriers are kept as documentation of the ordering the protocols
+ * require (the SIO mailbox protocol does the same).
+ */
+inline u32 read32(u64 addr)
+{
+	return *(const volatile u32 *)(uintptrT)addr;
+}
+
+inline void write32(u64 addr, u32 v)
+{
+	*(volatile u32 *)(uintptrT)addr = v;
+}
+
+inline u64 read64(u64 addr)
+{
+	return *(const volatile u64 *)(uintptrT)addr;
+}
+
+inline void write64(u64 addr, u64 v)
+{
+	*(volatile u64 *)(uintptrT)addr = v;
+}
+
+inline void dmaRmb()
+{
+	/* Device memory does not reorder accesses. */
+}
+
+inline void dmaWmb()
+{
+	/* Device memory does not reorder accesses. */
+}

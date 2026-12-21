@@ -10,7 +10,7 @@ The end goal is to take over from iBoot, prepare the hardware and the device tre
 | --------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | **M0**    | Text console on the iBoot framebuffer, dump of `boot_args`, CPU state and ADT root, exception vectors | **Works on the M1** (MacBook Air, macOS 27.3) |
 | M1        | Full ADT dump (tree, `/chosen`, `/cpus`, memory map)                                                  | —                                             |
-| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | **Boots on the M1** (internal SSD not probed yet) |
+| M2        | Mainline Linux on 1 CPU, `simpledrm` and an initramfs                                                 | —                                             |
 | M3        | SMP (spin-table) and Apple core initialization                                                        | —                                             |
 | M4        | PCIe/Wi-Fi, USB-C                                                                                     | —                                             |
 | M5        | Stage 2 loaded from storage                                                                           | —                                             |
@@ -35,15 +35,15 @@ brew install qemu      # optional, for the emulated test
 cmake --preset default                    # configure into build/ (Ninja + aarch64-none-elf toolchain)
 cmake --build --preset default            # produces build/crab-boot.elf and build/crab-boot.bin
 cmake --build --preset qemu-test          # runs under QEMU, saves build/qemu-*.png
-cmake --build --preset deploy             # copies the image + install script to /Volumes/PaguroBoot
 ```
 
-To embed the stage 1 Linux (kernel, device tree and initramfs, built in a container with colima/docker):
+The boot menu only shows in a build without `CRAB_VERBOSE` (or with Tab at the end of the verbose dump). Its QEMU test drives it with keys, the mouse and a click over a set of demo entries:
 
 ```sh
-stage1/build.sh                           # produces build/stage1/{Image,t8103-j313.dtb,initramfs.cpio.gz}
-cmake --preset stage1                     # configure into build-linux/ with CRAB_STAGE1_DIR set
-cmake --build --preset stage1-deploy      # build and copy to /Volumes/PaguroBoot
+cmake -S . -B build-menu -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64-none-elf.cmake -DCRAB_VERBOSE=OFF
+cmake --build build-menu
+python3 -I tests/qemu/run.py --image build-menu/crab-boot.bin --menu-test --boot-wait 30 --out build-menu/qemu-menu.png
+cmake --build --preset deploy             # copies the image + install script to /Volumes/PaguroBoot
 ```
 
 The toolchain file (`cmake/toolchain-aarch64-none-elf.cmake`) uses Homebrew's clang and `llvm-objcopy` and calls `ld.lld` directly instead of going through the clang driver. The `compile_commands.json` generated in `build/` is picked up by clangd.
@@ -66,38 +66,42 @@ See [`docs/INSTALL.md`](docs/INSTALL.md).
 3. `main.c` reads the framebuffer from `boot_args.Video` and shows the boot screen (logo, progress bar, status line). With `-v` in the boot arguments it brings up the text console instead and prints the state it received. Text is anti-aliased: fonts are rasterized at build time into glyph atlases (`tools/fontgen.swift`) and blended at runtime.
 4. Exceptions print ESR/ELR/FAR/SPSR, the registers and the ELR offset inside the image. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
 
-With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`, and the console does not scroll (it wraps to the top).
+With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`. The console keeps a scrollback that the arrow keys (USB or internal keyboard) and a two-finger drag on the internal trackpad move through; to keep uncached framebuffer writes cheap it composes each cell in RAM, writes it with 64-bit stores, and redraws scrolling output in batches (at most every 30 ms). The console font size is `CRAB_CONSOLE_FONT_PX` (default 20 px: 176 x 59 cells on the 2560x1600 panel).
 
 ## Layout
 
 ```
 CMakeLists.txt    build (targets crab-boot, qemu-test, deploy)
 cmake/            bare-metal toolchain, image checks, deploy script
-src/start.S       entry point, self-relocation, exception vectors
-src/linker.ld     layout (PIE at 0, BSS and stack inside, padded to 16 KiB)
-src/main.c        M0: boot flow, verbose dump of boot_args/CPU/ADT, exception handler
-src/fb.[ch]       framebuffer primitives (x2r10g10b10 / x8r8g8b8)
-src/ui.[ch]       boot screen: logo, progress bar, status line
-src/boot_args.h   struct boot_args (XNU)
-src/adt.[ch]      Apple Device Tree reader
-src/console.[ch]  full-screen text console (verbose mode, exceptions)
-src/wdt.[ch]      T8103 watchdogs (disabled at entry)
-src/printf.[ch]   minimal vsnprintf
-src/text.[ch]     anti-aliased text from build-time glyph atlases
-src/dt.[ch]       flattened device tree fix-ups for Linux (memory, /chosen, framebuffer)
-src/linux.[ch]    Linux arm64 boot protocol: placement, DT preparation, handoff
-src/linux_payload.S  embedded stage 1 kernel, DTB and initramfs
-src/libfdt/       libfdt from dtc v1.8.1 (BSD-2-Clause)
-stage1/           stage 1 Linux: kernel config, initramfs, container build
+src/core/         entry, self-relocation, exception vectors, boot flow,
+                  boot_args, printf/string, linker script
+src/mach/         Apple Silicon machine layer: ADT reader, framebuffer,
+                  T8103 watchdogs, GPIO/pin controller
+src/console/      full-screen text console and anti-aliased text
+src/ui/           boot screen: logo, progress bar, status line; pointer
+                  overlay shared with the console
+src/menu/         boot menu: entry discovery (bootScanRun) and the menu
+                  screen, a startup-picker grid of icons (keys, trackpad/
+                  mouse pointer, Continue button)
+src/dt/           device tree fix-ups for Linux + vendored libfdt
+                  (dtc v1.8.1, BSD-2-Clause)
+src/storage/      partition tables (GPT), read-only
+src/drivers/      input stack: SIO mailbox, DART, SPI HID transport,
+                  HID report decoding, trackpad, input events; xHCI host
+                  (control, interrupt, bulk), USB mass storage (BOT/SCSI,
+                  read-only)
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
 tests/qemu/       emulated test with a synthetic iBoot handoff
-tools/png2c.py    PNG to C array for the logo (Python standard library only)
+tools/png2c.py    PNG to C array for the logo, and RLE with alpha for the
+                  menu icons (Python standard library only)
+tools/icongen.swift  draws assets/icons/*.png (CoreGraphics, run by hand)
 tools/fontgen.swift  font to glyph atlas (CoreText, macOS)
-assets/           boot logo and fonts (Fira Sans, Fira Code: SIL OFL 1.1)
+assets/           boot logo, menu icons (icons/) and fonts (Fira Sans,
+                  Fira Code: SIL OFL 1.1)
 ```
 
 ## License
 
 GPL-2.0. See [`LICENSE`](LICENSE).
 
-The fonts in `assets/fonts/` (Fira Sans, Fira Code) are under the SIL Open Font License 1.1; their license texts are next to them. The logo in `assets/` belongs to the Paguro project.
+The fonts in `assets/fonts/` (Fira Sans, Fira Code) are under the SIL Open Font License 1.1; their license texts are next to them. The logo in `assets/` belongs to the Paguro project. The menu icons in `assets/icons/` are original drawings made by `tools/icongen.swift` (GPL-2.0); Apple's logo and macOS artwork are Apple's trademarks and are not included. Other icons can be used through `CRAB_ICON_LINUX` and `CRAB_ICON_MACOS` (256x256 RGBA PNG).

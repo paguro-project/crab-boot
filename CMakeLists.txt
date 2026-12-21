@@ -10,7 +10,7 @@ if(NOT CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-aarch64-none-elf.cmake)
 endif()
 
-project(crab-boot LANGUAGES C ASM)
+project(crab-boot LANGUAGES C ASM CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -46,20 +46,45 @@ set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
 set(CRAB_LOGO ${CMAKE_CURRENT_SOURCE_DIR}/assets/paguro-logo.png CACHE FILEPATH
     "Boot screen logo (8-bit RGB/RGBA PNG)")
 
-set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/linker.ld)
+set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/core/linker.ld)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # The logo is converted to RGB888 by a standard-library-only script.
-set(CRAB_LOGO_C ${CMAKE_BINARY_DIR}/generated/logo.c)
+set(CRAB_LOGO_SRC ${CMAKE_BINARY_DIR}/generated/logo.cpp)
 add_custom_command(
-  OUTPUT ${CRAB_LOGO_C}
+  OUTPUT ${CRAB_LOGO_SRC}
   COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py
-          --bg ${CRAB_UI_BG} --name logo ${CRAB_LOGO} ${CRAB_LOGO_C}
+          --bg ${CRAB_UI_BG} --name logo --section .assets
+          ${CRAB_LOGO} ${CRAB_LOGO_SRC}
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py ${CRAB_LOGO}
   COMMENT "Converting the boot logo"
   VERBATIM
 )
+
+# Boot menu icons (256x256 RGBA PNG), kept with their alpha and run-length
+# encoded: the menu draws them over the background and over the selection.
+# The defaults are drawn by tools/icongen.swift.
+set(CRAB_ICON_LINUX ${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/linux.png CACHE FILEPATH
+    "Boot menu icon for Linux kernels (8-bit RGBA PNG)")
+set(CRAB_ICON_MACOS ${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/macos.png CACHE FILEPATH
+    "Boot menu icon for macOS (8-bit RGBA PNG)")
+set(CRAB_ICON_SOURCES)
+foreach(icon IN ITEMS "iconLinux|${CRAB_ICON_LINUX}" "iconMacos|${CRAB_ICON_MACOS}")
+  string(REPLACE "|" ";" icon "${icon}")
+  list(GET icon 0 icon_name)
+  list(GET icon 1 icon_png)
+  set(icon_c ${CMAKE_BINARY_DIR}/generated/${icon_name}.cpp)
+  add_custom_command(
+    OUTPUT ${icon_c}
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py
+            --rle --name ${icon_name} --section .assets ${icon_png} ${icon_c}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py ${icon_png}
+    COMMENT "Converting the ${icon_name} menu icon"
+    VERBATIM
+  )
+  list(APPEND CRAB_ICON_SOURCES ${icon_c})
+endforeach()
 
 # Fonts are rasterized at build time by a small CoreText tool (macOS), into
 # anti-aliased glyph atlases. Sizes are in pixels for the 2560x1600 panel.
@@ -75,11 +100,15 @@ add_custom_command(
 )
 
 set(CRAB_FONT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts)
+# Console face size. The M1 panel is 2560x1600 at ~227 dpi: 20 px gives
+# ~176 x 59 cells next to the logo, 18 px ~192 x 66. The console holds at
+# most 224 columns (src/console/console.cpp), i.e. 10 px cells (~16 px).
+set(CRAB_CONSOLE_FONT_PX 20 CACHE STRING "Console font size in pixels (Fira Code)")
 set(CRAB_FACES
   # name       font file             px  characters ("" = printable ASCII)
-  "face_title|FiraSans-Medium.ttf|72|abcdefghijklmnopqrstuvwxyz-"
-  "face_text|FiraSans-Regular.ttf|30|"
-  "face_mono|FiraCode-Regular.ttf|26|"
+  "faceTitle|FiraSans-Medium.ttf|72|abcdefghijklmnopqrstuvwxyz-"
+  "faceText|FiraSans-Regular.ttf|30|"
+  "faceMono|FiraCode-Regular.ttf|${CRAB_CONSOLE_FONT_PX}|"
 )
 set(CRAB_FACE_SOURCES)
 foreach(spec IN LISTS CRAB_FACES)
@@ -92,7 +121,7 @@ foreach(spec IN LISTS CRAB_FACES)
   if(face_chars)
     list(APPEND face_args --chars ${face_chars})
   endif()
-  set(face_c ${CMAKE_BINARY_DIR}/generated/${face_name}.c)
+  set(face_c ${CMAKE_BINARY_DIR}/generated/${face_name}.cpp)
   add_custom_command(
     OUTPUT ${face_c}
     COMMAND ${CRAB_FONTGEN} ${face_args} ${face_c}
@@ -117,80 +146,106 @@ if(CRAB_TEST_PAYLOAD_MB GREATER 0)
     COMMENT "Generating a ${CRAB_TEST_PAYLOAD_MB} MiB test payload"
     VERBATIM
   )
-  list(APPEND CRAB_TEST_SOURCES src/payload_test.S)
-  set_source_files_properties(src/payload_test.S PROPERTIES
+  list(APPEND CRAB_TEST_SOURCES src/core/payload_test.S)
+  set_source_files_properties(src/core/payload_test.S PROPERTIES
     COMPILE_DEFINITIONS "CRAB_TEST_PAYLOAD_FILE=\"${CRAB_TEST_PAYLOAD_BIN}\""
     OBJECT_DEPENDS ${CRAB_TEST_PAYLOAD_BIN})
 endif()
 
-# Stage 1 Linux embedded in the boot object (stage1/build.sh output):
-# Image, t8103-j313.dtb and initramfs.cpio.gz. Empty = no Linux.
-set(CRAB_STAGE1_DIR "" CACHE PATH "Directory with the stage 1 Linux payload")
-set(CRAB_LINUX_CMDLINE
-    "console=tty0 loglevel=7 maxcpus=1 pd_ignore_unused clk_ignore_unused fbcon=font:TER16x32 rdinit=/init"
-    CACHE STRING "Kernel command line for stage 1")
-set(CRAB_LINUX_SOURCES)
-if(CRAB_STAGE1_DIR)
-  if(CRAB_TEST_PAYLOAD_MB GREATER 0)
-    message(FATAL_ERROR "CRAB_STAGE1_DIR and CRAB_TEST_PAYLOAD_MB both use the payload section")
-  endif()
-  foreach(f Image t8103-j313.dtb initramfs.cpio.gz)
-    if(NOT EXISTS ${CRAB_STAGE1_DIR}/${f})
-      message(FATAL_ERROR "${CRAB_STAGE1_DIR}/${f} not found: run stage1/build.sh first")
-    endif()
-  endforeach()
-  list(APPEND CRAB_LINUX_SOURCES src/linux_payload.S)
-  set_source_files_properties(src/linux_payload.S PROPERTIES
-    COMPILE_DEFINITIONS "CRAB_LINUX_IMAGE=\"${CRAB_STAGE1_DIR}/Image\";CRAB_LINUX_DTB=\"${CRAB_STAGE1_DIR}/t8103-j313.dtb\";CRAB_LINUX_INITRD=\"${CRAB_STAGE1_DIR}/initramfs.cpio.gz\""
-    OBJECT_DEPENDS "${CRAB_STAGE1_DIR}/Image;${CRAB_STAGE1_DIR}/t8103-j313.dtb;${CRAB_STAGE1_DIR}/initramfs.cpio.gz")
-endif()
-
 # libfdt (dtc v1.8.1), see src/libfdt/README.
 set(CRAB_LIBFDT_SOURCES
-  src/libfdt/fdt.c
-  src/libfdt/fdt_ro.c
-  src/libfdt/fdt_rw.c
-  src/libfdt/fdt_strerror.c
-  src/libfdt/fdt_wip.c
+  # libfdt (dtc v1.8.1)
+  src/dt/libfdt/fdt.c
+  src/dt/libfdt/fdt_ro.c
+  src/dt/libfdt/fdt_rw.c
+  src/dt/libfdt/fdt_strerror.c
+  src/dt/libfdt/fdt_wip.c
 )
 set_source_files_properties(${CRAB_LIBFDT_SOURCES} PROPERTIES
   COMPILE_OPTIONS "-Wno-sign-compare;-Wno-unused-parameter;-Wno-missing-field-initializers")
 
+# The generated logo/face TUs are data-only: their symbols are referenced
+# from other translation units, which -Wunused-const-variable cannot see.
+set_source_files_properties(${CRAB_LOGO_SRC} ${CRAB_FACE_SOURCES} ${CRAB_ICON_SOURCES} PROPERTIES
+  COMPILE_OPTIONS "-Wno-unused-const-variable")
+
 add_executable(crab-boot
-  src/start.S
-  src/adt.c
-  src/console.c
-  src/dt.c
-  src/fb.c
-  src/linux.c
-  src/main.c
-  src/printf.c
-  src/string.c
-  src/text.c
-  src/ui.c
-  src/wdt.c
-  ${CRAB_LOGO_C}
-  ${CRAB_FACE_SOURCES}
-  ${CRAB_TEST_SOURCES}
-  ${CRAB_LINUX_SOURCES}
+  # core: entry, relocation, boot flow, utilities
+  src/core/start.S
+  src/core/main.cpp
+  src/core/printf.cpp
+  src/core/string.cpp
+  # mach: Apple Silicon machine layer
+  src/mach/adt.cpp
+  src/mach/fb.cpp
+  src/mach/gpio.cpp
+  src/mach/wdt.cpp
+  # console and boot screen
+  src/console/console.cpp
+  src/console/text.cpp
+  src/ui/ui.cpp
+  src/ui/pointer.cpp
+  # storage: partition tables and file systems (read-only)
+  src/storage/gpt.cpp
+  src/storage/fat.cpp
+  src/storage/bls.cpp
+  # menu: boot entry discovery and the boot menu
+  src/menu/entries.cpp
+  src/menu/menu.cpp
+  # dt: device tree fix-ups
+  src/dt/dt.cpp
+  src/dt/atc.cpp
+  src/boot/linux.cpp
   ${CRAB_LIBFDT_SOURCES}
+  # drivers: internal input stack (SPI HID over SIO)
+  src/drivers/dart.cpp
+  src/drivers/sio.cpp
+  src/drivers/pmgr.cpp
+  src/drivers/spiHid.cpp
+  src/drivers/hid.cpp
+  src/drivers/input.cpp
+  src/drivers/keymap.cpp
+  src/drivers/trackpad.cpp
+  # drivers: xHCI host (USB ports)
+  src/drivers/xhci.cpp
+  src/drivers/usbhost.cpp
+  src/drivers/usbStorage.cpp
+  src/drivers/i2c.cpp
+  src/drivers/hpm.cpp
+  # generated: logo, menu icons and font atlases
+  ${CRAB_LOGO_SRC}
+  ${CRAB_ICON_SOURCES}
+  ${CRAB_FACE_SOURCES}
+  # optional: size-test payload
+  ${CRAB_TEST_SOURCES}
 )
 
 set_target_properties(crab-boot PROPERTIES
   SUFFIX .elf
+  CXX_STANDARD 23
+  CXX_STANDARD_REQUIRED ON
   C_STANDARD 11
   C_EXTENSIONS ON
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   LINK_DEPENDS ${CRAB_LINKER_SCRIPT}
 )
 
-target_include_directories(crab-boot PRIVATE src src/libfdt)
+target_include_directories(crab-boot PRIVATE
+  src/core
+  src/mach
+  src/console
+  src/ui
+  src/menu
+  src/storage
+  src/boot
+  src/dt
+  src/dt/libfdt
+  src/drivers
+)
 target_compile_definitions(crab-boot PRIVATE
-  $<$<COMPILE_LANGUAGE:C>:CRAB_VERSION="${CRAB_VERSION}">
-  $<$<COMPILE_LANGUAGE:C>:CRAB_VERBOSE=$<BOOL:${CRAB_VERBOSE}>>
-  $<$<COMPILE_LANGUAGE:C>:CRAB_TEST_PAYLOAD_MB=${CRAB_TEST_PAYLOAD_MB}>
-  $<$<COMPILE_LANGUAGE:C>:CRAB_LINUX=$<BOOL:${CRAB_STAGE1_DIR}>>
-  $<$<COMPILE_LANGUAGE:C>:CRAB_LINUX_CMDLINE="${CRAB_LINUX_CMDLINE}">
+  $<$<COMPILE_LANGUAGE:CXX>:crabVersion="${CRAB_VERSION}">
+  $<$<COMPILE_LANGUAGE:CXX>:crabVerbose=$<BOOL:${CRAB_VERBOSE}>>
+  $<$<COMPILE_LANGUAGE:CXX>:crabTestPayloadMb=${CRAB_TEST_PAYLOAD_MB}>
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 
@@ -204,14 +259,20 @@ target_compile_options(crab-boot PRIVATE
   -fPIE
 )
 
-target_compile_options(crab-boot PRIVATE $<$<COMPILE_LANGUAGE:C>:
+target_compile_options(crab-boot PRIVATE $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:
   -O2 -g
   -Wall -Wextra -Werror -Wno-unused-parameter
   -ffreestanding -fno-builtin -nostdinc -nostdlib
-  -fno-stack-protector -fno-common -fno-plt
+  -fno-stack-protector -fno-plt
   -mcmodel=tiny
   -fno-unwind-tables -fno-asynchronous-unwind-tables
   -ffunction-sections -fdata-sections
+>)
+
+# C++ only: freestanding without exceptions/RTTI. The vendored libfdt
+# stays plain C and links against the C-linkage runtime in src/core.
+target_compile_options(crab-boot PRIVATE $<$<COMPILE_LANGUAGE:CXX>:
+  -fno-exceptions -fno-rtti
 >)
 
 # Passed straight to ld.lld (see CMAKE_C_LINK_EXECUTABLE in the toolchain).
@@ -239,11 +300,18 @@ add_custom_command(TARGET crab-boot POST_BUILD
 
 # Emulated smoke test (QEMU virt, EL2, synthetic boot_args/ADT/framebuffer).
 # Screenshots land in <build>/qemu-*.png.
-foreach(scenario ok verbose fault)
+foreach(scenario ok verbose fault usb)
+  set(_qemu_extra "")
+  if(scenario STREQUAL "verbose" OR scenario STREQUAL "usb")
+    # The dump flows continuously (no page pauses); capture mid-dump and
+    # the settled final screen.
+    set(_qemu_extra --shots 6,20)
+  endif()
   list(APPEND _qemu_cmds
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/qemu/run.py
             --image ${CRAB_BIN} --scenario ${scenario}
-            --out ${CMAKE_BINARY_DIR}/qemu-${scenario}.png)
+            --out ${CMAKE_BINARY_DIR}/qemu-${scenario}.png
+            ${_qemu_extra})
 endforeach()
 add_custom_target(qemu-test ${_qemu_cmds}
   DEPENDS crab-boot

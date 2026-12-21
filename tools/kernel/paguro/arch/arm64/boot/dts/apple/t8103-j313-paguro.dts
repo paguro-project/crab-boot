@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Paguro: Apple MacBook Air (M1, 2020), the mainline j313 tree plus the
+ * devices the Paguro drivers handle.
+ */
+
+#include "t8103-j313.dts"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/*
+ * Internal keyboard and trackpad: spi3 with its own chip select (pin 49
+ * in spi3_pins), enable on AP gpio 195, data-ready on nub gpio 13 (low
+ * while the device has a packet). 120 MHz / 63, about 1.9 MHz.
+ */
+&spi3 {
+	status = "okay";
+
+	hid@0 {
+		compatible = "paguro,apple-spi-hid";
+		reg = <0>;
+		spi-max-frequency = <1904762>;
+		spi-cs-setup-delay-ns = <100000>;
+		spi-cs-inactive-delay-ns = <100000>;
+		spien-gpios = <&pinctrl_ap 195 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+
+/*
+ * The NVRAM flash stays out of Linux's reach: Paguro never writes NVRAM
+ * or the SPI NOR, and with spi1 disabled no driver can.
+ */
+&spi1 {
+	status = "disabled";
+};
+
+/*
+ * IOMMUs (DART) Linux would reset but Paguro does not use yet: PCIe
+ * (Wi-Fi/Bluetooth; the loader does not bring PCIe up, and probing its
+ * DART stopped the boot) and the SIO coprocessor. The USB DARTs stay.
+ */
+&pcie0 {
+	status = "disabled";
+};
+
+&pcie0_dart_0 {
+	status = "disabled";
+};
+
+&pcie0_dart_1 {
+	status = "disabled";
+};
+
+&pcie0_dart_2 {
+	status = "disabled";
+};
+
+&sio_dart {
+	status = "disabled";
+};
