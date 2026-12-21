@@ -22,7 +22,7 @@ echo "deferred probes:"
 cat /sys/kernel/debug/devices_deferred 2>/dev/null | sed 's/^/  /'
 echo
 echo "kernel log (nvme, ans, sart, rtkit, mailbox):"
-dmesg | grep -i -E "nvme|ans2|sart|rtkit|mbox|mailbox" | grep -v "sync_state" | tail -n 20
+dmesg | grep -i -E "nvme|ans2|apcie|sart|rtkit|mbox|mailbox|parent domain|genpd|pwrstate.*(fail|err)" | grep -v "sync_state" | tail -n 20
 echo
 echo "M1a done: nothing to load yet. Hold the power button to shut down."
 
