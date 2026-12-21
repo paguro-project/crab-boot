@@ -64,6 +64,150 @@ bool consoleReady(void)
 	return con.ready;
 }
 
+/*
+ * Mouse pointer drawn over the console. The panel cannot be read cheaply
+ * and the text layer redraws cells at any time, so the pointer keeps the
+ * pixels it covers (saveUnder) and every console drawing path hides it
+ * when it touches the covered area (pointerGuard), then shows it again
+ * once done (pointerRestore), reading the new pixels back.
+ *
+ * Arrow bitmap, hotspot top-left: 'X' outline, '.' fill, ' ' clear.
+ */
+static const char *const arrow[] = {
+	"X           ",
+	"XX          ",
+	"X.X         ",
+	"X..X        ",
+	"X...X       ",
+	"X....X      ",
+	"X.....X     ",
+	"X......X    ",
+	"X.......X   ",
+	"X........X  ",
+	"X.........X ",
+	"X......XXXXX",
+	"X...X..X    ",
+	"X..XX..X    ",
+	"X.X  X..X   ",
+	"XX   X..X   ",
+	"X     X..X  ",
+	"      X..X  ",
+	"       XX   ",
+};
+constexpr u32 arrowW = 12;
+constexpr u32 arrowH = arraySize(arrow);
+/* Doubled on panels wider than 2000 px (the 2560x1600 Retina one). */
+constexpr u32 arrowMaxScale = 2;
+constexpr u32 ptrMaxW = arrowW * arrowMaxScale;
+constexpr u32 ptrMaxH = arrowH * arrowMaxScale;
+
+static struct {
+	bool on;      /* wanted on screen */
+	bool drawn;   /* currently on the panel */
+	bool guarded; /* hidden by a drawing path, to be restored */
+	u32 x, y;     /* hotspot */
+	u32 w, h;     /* drawn size, clipped at the panel edges */
+	u32 scale;
+	u32 saveUnder[ptrMaxW * ptrMaxH];
+	u32 composed[ptrMaxW * ptrMaxH];
+} ptr;
+
+static void pointerHide(void)
+{
+	if (!ptr.drawn)
+		return;
+	fbBlit(ptr.x, ptr.y, ptr.w, ptr.h, ptr.saveUnder);
+	ptr.drawn = false;
+}
+
+static void pointerDraw(void)
+{
+	if (ptr.drawn || !ptr.on)
+		return;
+	if (!ptr.scale)
+		ptr.scale = fbWidth() > 2000 ? arrowMaxScale : 1;
+	u32 fullW = arrowW * ptr.scale, fullH = arrowH * ptr.scale;
+	ptr.w = fbWidth() - ptr.x < fullW ? fbWidth() - ptr.x : fullW;
+	ptr.h = fbHeight() - ptr.y < fullH ? fbHeight() - ptr.y : fullH;
+
+	fbRead(ptr.x, ptr.y, ptr.w, ptr.h, ptr.saveUnder);
+	u32 black = fbColor(0x000000), white = fbColor(0xffffff);
+	for (u32 j = 0; j < ptr.h; j++) {
+		const char *row = arrow[j / ptr.scale];
+		for (u32 i = 0; i < ptr.w; i++) {
+			char c = row[i / ptr.scale];
+			u32 k = j * ptr.w + i;
+			/* macOS pointer: black fill, white outline. */
+			ptr.composed[k] = c == 'X' ? white
+					: c == '.' ? black
+						   : ptr.saveUnder[k];
+		}
+	}
+	fbBlit(ptr.x, ptr.y, ptr.w, ptr.h, ptr.composed);
+	ptr.drawn = true;
+}
+
+/* Called before drawing the rectangle: hides the pointer if it overlaps. */
+static void pointerGuard(u32 x, u32 y, u32 w, u32 h)
+{
+	if (!ptr.drawn)
+		return;
+	if (x >= ptr.x + ptr.w || ptr.x >= x + w || y >= ptr.y + ptr.h ||
+	    ptr.y >= y + h)
+		return;
+	pointerHide();
+	ptr.guarded = true;
+}
+
+/* Called after a drawing path: puts a guarded pointer back. */
+static void pointerRestore(void)
+{
+	if (!ptr.guarded)
+		return;
+	ptr.guarded = false;
+	pointerDraw();
+}
+
+void consolePointerShow(bool on)
+{
+	if (!con.ready)
+		return;
+	if (on && !ptr.on) {
+		ptr.x = fbWidth() / 2;
+		ptr.y = fbHeight() / 2;
+	}
+	ptr.on = on;
+	if (on)
+		pointerDraw();
+	else
+		pointerHide();
+}
+
+void consolePointerMove(s32 dx, s32 dy)
+{
+	if (!con.ready || !ptr.on || (!dx && !dy))
+		return;
+	s64 x = (s64)ptr.x + dx, y = (s64)ptr.y + dy;
+	s64 maxX = (s64)fbWidth() - 1, maxY = (s64)fbHeight() - 1;
+	x = x < 0 ? 0 : x > maxX ? maxX : x;
+	y = y < 0 ? 0 : y > maxY ? maxY : y;
+	if ((u32)x == ptr.x && (u32)y == ptr.y)
+		return;
+	pointerHide();
+	ptr.x = (u32)x;
+	ptr.y = (u32)y;
+	pointerDraw();
+}
+
+bool consolePointerCell(u32 *col, u32 *row)
+{
+	if (!con.ready || !ptr.on)
+		return false;
+	*col = ptr.x / con.face->cellWidth;
+	*row = ptr.y / con.face->lineHeight;
+	return *col < con.cols && *row < con.rows;
+}
+
 void consoleSetColors(u32 fgRgb, u32 bgRgb)
 {
 	inkInit(&con.ink, fgRgb, bgRgb);
@@ -120,8 +264,9 @@ static u32 bottomTop(void)
 
 static void drawCell(u32 col, u32 row)
 {
-	textCell(con.face, col * con.face->cellWidth,
-		 row * con.face->lineHeight, con.screen[row][col], &con.ink);
+	u32 x = col * con.face->cellWidth, y = row * con.face->lineHeight;
+	pointerGuard(x, y, con.face->cellWidth, con.face->lineHeight);
+	textCell(con.face, x, y, con.screen[row][col], &con.ink);
 }
 
 /* Redraws only the cells that differ from the shadow buffer. */
@@ -147,6 +292,7 @@ static void redraw(void)
 		}
 	}
 	con.lastRedrawMs = timerMs();
+	pointerRestore();
 }
 
 void consoleFlush(void)
@@ -159,6 +305,7 @@ void consoleClear(void)
 {
 	if (!con.ready)
 		return;
+	pointerGuard(0, 0, fbWidth(), fbHeight());
 	fbFill(0, 0, fbWidth(), fbHeight(), con.ink.bg);
 	if (con.logoOn && logoWidth && logoHeight)
 		fbBlitRgb(con.logoX, con.logoY, logoWidth, logoHeight, logoRgb);
@@ -172,6 +319,7 @@ void consoleClear(void)
 	con.cx = 0;
 	for (u32 c = 0; c < con.cols; c++)
 		con.hist[0][c] = ' ';
+	pointerRestore();
 }
 
 static void newline(void)
@@ -228,6 +376,7 @@ void consolePutc(char c)
 	if (!con.stale && row < con.rows) {
 		con.screen[row][con.cx] = c;
 		drawCell(con.cx, row);
+		pointerRestore();
 	}
 	con.cx++;
 }

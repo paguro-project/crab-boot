@@ -31,4 +31,8 @@ void fbPlot(u32 x, u32 y, u32 color);
  * the bus transactions of per-pixel writes on uncached memory.
  */
 void fbBlit(u32 x, u32 y, u32 w, u32 h, const u32 *px);
-
+/*
+ * Reads a w x h block of native pixels back into `px` (`w` per row), the
+ * counterpart of fbBlit. Uncached reads are slow: keep blocks small.
+ */
+void fbRead(u32 x, u32 y, u32 w, u32 h, u32 *px);

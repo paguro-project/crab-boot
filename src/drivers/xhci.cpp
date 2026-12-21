@@ -129,7 +129,7 @@ constexpr u32 devSlots = Xhci::maxDevices + 1; /* slot 0 = scratchpad */
 
 alignas(64) static struct trb cmdRingMem[cmdRingTrbs];
 alignas(64) static struct trb ep0RingMem[devSlots][ep0RingTrbs];
-alignas(64) static struct trb intRingMem[intRingTrbs];
+alignas(64) static struct trb intRingMem[Xhci::maxIntEps][intRingTrbs];
 alignas(64) static struct trb eventRing[eventRingTrbs];
 alignas(64) static u64 dcbaa[devSlots];
 /*
@@ -374,10 +374,16 @@ bool Xhci::handleEvent()
 		cmdSlot_ = slot;
 	} else if (type == evTransfer) {
 		u32 dci = (control >> 16) & 0x1f;
-		if (slot == intSlot_ && dci == intDci_) {
-			intDone_ = true;
-			intCc_ = cc;
-		} else if (dci == 1) {
+		bool intHit = false;
+		for (u32 i = 0; i < intCount_ && !intHit; i++) {
+			struct intEp &ie = intEps_[i];
+			if (slot == ie.slot && dci == ie.dci) {
+				ie.done = true;
+				ie.cc = cc;
+				intHit = true;
+			}
+		}
+		if (!intHit && dci == 1) {
 			ctrlDone_ = true;
 			ctrlCc_ = cc;
 		}
@@ -607,62 +613,87 @@ static u32 xhciInterval(u32 speed, u8 bInterval)
 	return e;
 }
 
-bool Xhci::configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval)
-{
-	if (!slot || slot > maxDevices || !epNum || epNum > 15 || intSlot_)
-		return false;
-	u8 dci = (u8)(epNum * 2 + 1); /* IN endpoints have odd DCIs */
+/* Verbose marker for interrupt endpoint completion errors, so a stalled
+ * endpoint is visible on the console; a device that never reports stays
+ * silent here (the arm itself is announced by configureInterruptIn). */
+static u8 intErrPrints = 0;
 
-	intRing_.reset(intRingMem, intRingTrbs);
+s32 Xhci::configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval)
+{
+	if (!slot || slot > maxDevices || !epNum || epNum > 15 ||
+	    intCount_ >= maxIntEps)
+		return -1;
+	u8 dci = (u8)(epNum * 2 + 1); /* IN endpoints have odd DCIs */
+	struct intEp &ie = intEps_[intCount_];
+	struct trb *ringMem = intRingMem[intCount_];
+
+	ie.ring.reset(ringMem, intRingTrbs);
 
 	inputReset();
 	inCtx(0)[1] = (1u << 0) | (1u << dci); /* slot + the endpoint */
-	/* Slot context from the output context, with enough entries. */
+	/* Slot context from the output context, with enough entries. The
+	 * output slot context is the Address Device snapshot: a second
+	 * endpoint of the same slot must not shrink the context array the
+	 * first endpoint already grew. */
 	u32 *sl = inSlot();
 	for (u32 i = 0; i < 8; i++)
 		sl[i] = outEntry(slot, 0)[i];
 	u32 entries = (sl[0] & slotEntriesMask) >> slotEntriesShift;
+	if (slotCtxHi_[slot] > entries)
+		entries = slotCtxHi_[slot];
 	if (entries < dci)
-		sl[0] = (sl[0] & ~slotEntriesMask) |
-			((u32)dci << slotEntriesShift);
+		entries = dci;
+	slotCtxHi_[slot] = (u8)entries;
+	sl[0] = (sl[0] & ~slotEntriesMask) |
+		(entries << slotEntriesShift);
 
 	u32 *ep = inEp(dci);
 	ep[0] = xhciInterval(portSpeed_[slot], bInterval) << epIntervalShift;
 	ep[1] = (3u << epCerrShift) | (epTypeIntIn << epTypeShift) |
 		((u32)mps << epMpsShift);
-	ep[2] = (u32)pa(intRingMem) | 1; /* DCS = 1 */
-	ep[3] = (u32)(pa(intRingMem) >> 32);
+	ep[2] = (u32)pa(ringMem) | 1; /* DCS = 1 */
+	ep[3] = (u32)(pa(ringMem) >> 32);
 	ep[4] = mps | ((u32)mps << epMaxEsitShift); /* avg TRB, max ESIT */
 
 	u32 cc = command(pa(inputMem), trbType(cmdConfigureEndpoint) |
 						 ((u32)slot << trbSlotShift));
 	if (cc != ccSuccess) {
 		printf("xhci: Configure Endpoint failed, cc %u\n", cc);
-		return false;
+		return -1;
 	}
-	intSlot_ = slot;
-	intDci_ = dci;
-	intArmed_ = false;
-	return true;
+	printf("xhci: int-in slot %u ep %u -> dci %u, mps %u, interval %u, "
+	       "ctx entries %u\n",
+	       slot, epNum, dci, mps, bInterval, entries);
+	ie.slot = slot;
+	ie.dci = dci;
+	ie.armed = false;
+	ie.done = false;
+	return (s32)intCount_++;
 }
 
-bool Xhci::pollInterruptIn(u8 *buf, u32 len)
+bool Xhci::pollInterruptIn(s32 ep, u8 *buf, u32 len)
 {
-	if (!intSlot_)
+	if (ep < 0 || (u32)ep >= intCount_)
 		return false;
+	struct intEp &ie = intEps_[ep];
 
-	if (!intArmed_) {
-		intDone_ = false;
-		intRing_.push(pa(buf), len,
-			      trbType(trbNormal) | trbIsp | trbIoc);
-		ringDoorbell(intSlot_, intDci_);
-		intArmed_ = true;
+	if (!ie.armed) {
+		ie.done = false;
+		ie.ring.push(pa(buf), len,
+			     trbType(trbNormal) | trbIsp | trbIoc);
+		ringDoorbell(ie.slot, ie.dci);
+		ie.armed = true;
 	}
 
 	while (handleEvent())
 		;
-	if (!intDone_)
+	if (!ie.done)
 		return false;
-	intArmed_ = false;
-	return intCc_ == ccSuccess || intCc_ == ccShortPacket;
+	ie.armed = false;
+	if (ie.cc != ccSuccess && ie.cc != ccShortPacket && intErrPrints < 8) {
+		intErrPrints++;
+		printf("xhci: int-in slot %u dci %u completed, cc %u\n",
+		       ie.slot, ie.dci, ie.cc);
+	}
+	return ie.cc == ccSuccess || ie.cc == ccShortPacket;
 }

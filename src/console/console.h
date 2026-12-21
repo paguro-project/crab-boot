@@ -30,3 +30,13 @@ bool consoleReady(void);
  */
 void consoleScrollBy(s32 lines);
 
+/*
+ * Mouse pointer over the console: an arrow drawn on top of the text that
+ * the console hides and redraws around its own drawing. Show places it
+ * at the panel center; Move shifts the hotspot by (dx, dy) pixels,
+ * clamped to the panel.
+ */
+void consolePointerShow(bool on);
+void consolePointerMove(s32 dx, s32 dy);
+/* Console cell under the pointer's hotspot; false when off the text. */
+bool consolePointerCell(u32 *col, u32 *row);

@@ -120,3 +120,17 @@ void fbBlit(u32 x, u32 y, u32 w, u32 h, const u32 *px)
 			p[i] = s[i];
 	}
 }
+
+void fbRead(u32 x, u32 y, u32 w, u32 h, u32 *px)
+{
+	if (!fb.ready || x + w > fb.width || y + h > fb.height)
+		return;
+
+	for (u32 j = 0; j < h; j++) {
+		const volatile u32 *p =
+			fb.base + (u64)(y + j) * fb.stridePx + x;
+		u32 *d = px + (u64)j * w;
+		for (u32 i = 0; i < w; i++)
+			d[i] = p[i];
+	}
+}

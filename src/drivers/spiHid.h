@@ -49,6 +49,7 @@ class SpiHidReasm {
 struct spimc {
 	u64 base;
 	u32 csDelayUs; /* CS asserted to first clock, see spimcXfer */
+	bool csLow;    /* CS left asserted by a keepCs transfer */
 };
 
 /*
@@ -60,11 +61,14 @@ bool spimcInit(struct spimc *spi, const struct adt *adt);
 
 /*
  * One full-duplex transfer of `len` bytes (tx may be nullptr for a dummy
- * read); `modeBits` selects CPOL/CPHA. Polled, bounded by a 200 ms
- * timeout; false on timeout or unfinished transfer.
+ * read, rx nullptr for a write); `modeBits` selects CPOL/CPHA. Polled,
+ * bounded by a 200 ms timeout; false on timeout or unfinished transfer.
+ * keepCs leaves CS asserted so the next transfer continues the same
+ * message (no new CS-to-clock delay); a failed transfer always releases
+ * CS.
  */
 bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len,
-	       u32 modeBits);
+	       u32 modeBits, bool keepCs = false);
 
 /*
  * Direct transport for the internal keyboard/trackpad (INPUT-DRIVERS.md
@@ -93,3 +97,22 @@ bool spiHidUp();
 u32 spiHidPoll(u32 timeoutMs, spiHidReportCb cb, void *ctx, u32 maxPackets);
 
 u16 spiHidCrc16(const u8 *p, u32 len);
+
+/*
+ * Write to the device (linux drivers/input/keyboard/applespi.c,
+ * applespi_setup_write_txfrs): 100 us pause, CS low, CS-to-clock delay,
+ * the 256-byte packet, 100 us pause, then a 4-byte status read in the
+ * same CS assertion; ac 27 68 d5 means accepted. The reply, if any,
+ * arrives later as an ordinary read (flags 0x40) through spiHidPoll.
+ */
+constexpr u32 spihidStatusLen = 4;
+constexpr u8 spihidStatusOk[spihidStatusLen] = { 0xac, 0x27, 0x68, 0xd5 };
+
+/*
+ * Sends `pkt` (CRC already filled in) and reads the status into
+ * `status` (spihidStatusLen + 2 bytes: the slack covers the junk bytes
+ * reads can start with). Returns true when the transfers completed and
+ * the OK status appears at byte 0..2; false otherwise, `status` still
+ * holding what was read.
+ */
+bool spiHidWrite(const struct spiHidPkt &pkt, u8 status[spihidStatusLen + 2]);

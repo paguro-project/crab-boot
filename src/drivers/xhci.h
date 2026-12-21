@@ -126,21 +126,28 @@ public:
 	bool controlTransfer(u8 slot, const u8 setup[8], u8 *buf, u32 len,
 			     bool in);
 
+	/* Interrupt IN endpoints crab-boot drives (keyboard, mouse...). */
+	static constexpr u32 maxIntEps = 4;
+
 	/*
 	 * Adds interrupt IN endpoint `epNum` (1..15) of `slot` with a
 	 * Configure Endpoint command. `bInterval` is the endpoint
 	 * descriptor's field, converted per the device speed (xHCI 6.2.3.6).
-	 * Only one interrupt endpoint is supported.
+	 * Several endpoints of one slot may be added one after another:
+	 * each command only sets its own Add flag, so the ones already
+	 * running are kept (xHCI 4.6.6). Returns the handle for
+	 * pollInterruptIn, or -1.
 	 */
-	bool configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval);
+	s32 configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval);
 
 	/*
-	 * Non-blocking report read on the configured interrupt endpoint:
-	 * keeps one transfer of `len` bytes into `buf` armed (the device NAKs
-	 * until it has a report) and returns true once it completes, then
-	 * re-arms on the next call. `buf` must stay valid while armed.
+	 * Non-blocking report read on interrupt endpoint `ep` (a handle from
+	 * configureInterruptIn): keeps one transfer of `len` bytes into `buf`
+	 * armed (the device NAKs until it has a report) and returns true once
+	 * it completes, then re-arms on the next call. `buf` must stay valid
+	 * while armed.
 	 */
-	bool pollInterruptIn(u8 *buf, u32 len);
+	bool pollInterruptIn(s32 ep, u8 *buf, u32 len);
 
 private:
 	u32 rd32(u32 off) const;
@@ -182,14 +189,23 @@ private:
 	/* EP0 transfers: one outstanding per controller (polled). */
 	struct trbRing ep0Ring_[maxDevices + 1]; /* indexed by slot id */
 	u8 portSpeed_[maxDevices + 1] = {};
+	/* Largest context-array size (LAST_CTX) written per slot: the
+	 * output slot context is an Address Device snapshot, so a second
+	 * endpoint of the slot must not shrink the array the first one
+	 * grew (it would orphan the running context). */
+	u8 slotCtxHi_[maxDevices + 1] = {};
 	bool ctrlDone_ = false;
 	u32 ctrlCc_ = 0;
 
-	/* The interrupt IN endpoint. */
-	struct trbRing intRing_;
-	u8 intSlot_ = 0;
-	u8 intDci_ = 0;
-	bool intArmed_ = false;
-	bool intDone_ = false;
-	u32 intCc_ = 0;
+	/* The interrupt IN endpoints, in configuration order. */
+	struct intEp {
+		struct trbRing ring;
+		u8 slot = 0;
+		u8 dci = 0;
+		bool armed = false;
+		bool done = false;
+		u32 cc = 0;
+	};
+	struct intEp intEps_[maxIntEps];
+	u32 intCount_ = 0;
 };

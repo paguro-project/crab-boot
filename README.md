@@ -58,7 +58,7 @@ See [`docs/INSTALL.md`](docs/INSTALL.md).
 3. `main.c` reads the framebuffer from `boot_args.Video` and shows the boot screen (logo, progress bar, status line). With `-v` in the boot arguments it brings up the text console instead and prints the state it received. Text is anti-aliased: fonts are rasterized at build time into glyph atlases (`tools/fontgen.swift`) and blended at runtime.
 4. Exceptions print ESR/ELR/FAR/SPSR, the registers and the ELR offset inside the image. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
 
-With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`. The console keeps a scrollback that the arrow keys of a USB keyboard move through; to keep uncached framebuffer writes cheap it composes each cell in RAM, writes it with 64-bit stores, and redraws scrolling output in batches (at most every 30 ms). The console font size is `CRAB_CONSOLE_FONT_PX` (default 20 px: 176 x 59 cells on the 2560x1600 panel).
+With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`. The console keeps a scrollback that the arrow keys (USB or internal keyboard) and a two-finger drag on the internal trackpad move through; to keep uncached framebuffer writes cheap it composes each cell in RAM, writes it with 64-bit stores, and redraws scrolling output in batches (at most every 30 ms). The console font size is `CRAB_CONSOLE_FONT_PX` (default 20 px: 176 x 59 cells on the 2560x1600 panel).
 
 ## Layout
 
@@ -74,7 +74,7 @@ src/ui/           boot screen: logo, progress bar, status line
 src/dt/           device tree fix-ups for Linux + vendored libfdt
                   (dtc v1.8.1, BSD-2-Clause)
 src/drivers/      input stack: SIO mailbox, DART, SPI HID transport,
-                  HID report decoding, input events
+                  HID report decoding, trackpad, input events
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
 tests/qemu/       emulated test with a synthetic iBoot handoff
 tools/png2c.py    PNG to C array for the logo (Python standard library only)

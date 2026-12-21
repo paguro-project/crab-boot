@@ -203,7 +203,14 @@ def main():
                          "under TCG, and QEMU's usb-kbd folds a release "
                          "and the next press of the same key into one "
                          "report if the guest has not polled in between")
+    ap.add_argument("--mouse-test", action="store_true",
+                    help="headless mouse test: after the verbose boot "
+                         "settles, move the usb-mouse, click and turn the "
+                         "wheel through the QEMU monitor, capturing the "
+                         "framebuffer after each step")
     args = ap.parse_args()
+    if args.mouse_test and args.scenario != "usb":
+        args.scenario = "usb"
     if args.scroll_test and args.scenario != "usb":
         args.scenario = "usb"
         print("scroll-test: using the usb scenario (needs usb-kbd + "
@@ -260,7 +267,9 @@ def main():
                     # machine (USB-A keyboard on a USB-C hub): the verbose
                     # console's arrow-key scrolling reads its boot reports.
                     "-device", "usb-hub,port=2",
-                    "-device", "usb-kbd,port=2.1"]
+                    "-device", "usb-kbd,port=2.1",
+                    # A boot mouse next to it drives the console pointer.
+                    "-device", "usb-mouse,port=2.2"]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
         if args.interactive:
@@ -270,6 +279,68 @@ def main():
                 p.wait()
             except KeyboardInterrupt:
                 p.terminate()
+            return
+        if args.mouse_test:
+            stem, ext = os.path.splitext(out_png)
+            print(f"mouse-test: waiting {args.boot_wait:.0f}s for the "
+                  "verbose boot to settle", flush=True)
+            time.sleep(args.boot_wait)
+            captures = []
+
+            def monitor(cmd, settle=1.0):
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+                time.sleep(settle)
+
+            def capture(tag):
+                raw = os.path.join(tmp, f"mouse-{tag}.raw")
+                monitor(f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw}\"",
+                        0.5)
+                captures.append((tag, raw))
+
+            capture("base")
+            # Relative moves, in small steps as a real mouse reports.
+            for _ in range(10):
+                monitor("mouse_move -40 -30", 0.3)
+            time.sleep(1.0)
+            capture("moved")
+            monitor("mouse_button 1", 0.5)
+            monitor("mouse_button 0", 1.5)
+            capture("clicked")
+            # Wheel up first: HMP dz > 0 is WHEEL_UP, which scrolls toward
+            # the older lines the boot output left above the viewport. The
+            # console sits at the bottom after boot, so a wheel-down there
+            # would clamp and look like a dead wheel.
+            for _ in range(4):
+                monitor("mouse_move 0 0 1", 0.5)
+            time.sleep(1.0)
+            capture("wheel-up")
+            for _ in range(4):
+                monitor("mouse_move 0 0 -1", 0.5)
+            time.sleep(1.0)
+            capture("wheel-down")
+            monitor("quit", 0)
+            p.communicate(timeout=60)
+            frames = {}
+            for tag, raw in captures:
+                if not os.path.exists(raw):
+                    continue
+                png = f"{stem}-mouse-{tag}{ext}"
+                with open(raw, "rb") as f:
+                    frames[tag] = f.read()
+                write_png(png, frames[tag], FB_W, FB_H, FB_STRIDE)
+                print(f"framebuffer: {png}")
+            if len(frames) != 5:
+                sys.exit("mouse-test: FAILED, missing captures")
+            if frames["moved"] == frames["base"]:
+                sys.exit("mouse-test: FAILED, the pointer did not move")
+            if frames["clicked"] == frames["moved"]:
+                sys.exit("mouse-test: FAILED, the click was not echoed")
+            if frames["wheel-up"] == frames["clicked"]:
+                sys.exit("mouse-test: FAILED, the wheel-up did not scroll")
+            if frames["wheel-down"] == frames["wheel-up"]:
+                sys.exit("mouse-test: FAILED, the wheel-down did not scroll")
+            print("mouse-test: OK")
             return
         if args.scroll_test:
             stem, ext = os.path.splitext(out_png)

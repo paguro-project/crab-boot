@@ -99,6 +99,7 @@ bool spimcInit(struct spimc *spi, const struct adt *adt)
 
 	spi->base = base;
 	spi->csDelayUs = 0;
+	spi->csLow = false;
 
 	/* Idle state as the mainline driver leaves it, but in polled mode. */
 	write32(base + spimcPin, spimcPinCs); /* CS high */
@@ -143,8 +144,19 @@ static void spimcRxPull(struct spimc *spi, u8 *&p, u32 &left)
 	}
 }
 
+/* Busy-waits `us` microseconds on the generic timer. */
+static void delayUs(u32 us)
+{
+	if (!us)
+		return;
+	u64 freq = readSysreg(Sysreg::cntfrqEl0);
+	u64 until = readSysreg(Sysreg::cntpctEl0) + freq * us / 1000000 + 1;
+	while (readSysreg(Sysreg::cntpctEl0) < until)
+		;
+}
+
 bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len,
-	       u32 modeBits)
+	       u32 modeBits, bool keepCs)
 {
 	u64 start = timerMs();
 	const u8 *txPtr = tx;
@@ -167,17 +179,15 @@ bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len,
 	 * puts a "cs-to-clk" delay transfer (spi_cs_delay) before every
 	 * read; without it the j313 keyboard shifts the packet by one byte
 	 * (observed, build b10). spi-apple.c leaves the controller's own
-	 * DELAY_PRE off, so the delay is a CPU wait here.
+	 * DELAY_PRE off, so the delay is a CPU wait here. A transfer that
+	 * continues a keepCs one is already past that point.
 	 */
-	write32(spi->base + spimcPin,
-		read32(spi->base + spimcPin) & ~spimcPinCs);
-	if (spi->csDelayUs) {
-		u64 freq = readSysreg(Sysreg::cntfrqEl0);
-		u64 until = readSysreg(Sysreg::cntpctEl0) +
-			    freq * spi->csDelayUs / 1000000 + 1;
-		while (readSysreg(Sysreg::cntpctEl0) < until)
-			;
+	if (!spi->csLow) {
+		write32(spi->base + spimcPin,
+			read32(spi->base + spimcPin) & ~spimcPinCs);
+		delayUs(spi->csDelayUs);
 	}
+	spi->csLow = false;
 	write32(spi->base + spimcCfg, modeBits);
 	write32(spi->base + spimcClkdiv, spihidClkdiv & spimcClkdivMask);
 	write32(spi->base + spimcShiftcfg,
@@ -222,9 +232,14 @@ bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len,
 		spimcRxPull(spi, rx, rxLeft);
 
 	write32(spi->base + spimcCtrl, 0);
+	bool done = !txLeft && !rxLeft;
+	if (keepCs && done) {
+		spi->csLow = true;
+		return true;
+	}
 	write32(spi->base + spimcPin,
 		read32(spi->base + spimcPin) | spimcPinCs);
-	return !txLeft && !rxLeft;
+	return done;
 }
 
 /* CRC-16/USB (poly 0x8005 reflected, init 0x0000), as traced. */
@@ -267,6 +282,8 @@ alignas(8) static u8 gPkt[spihidReadLen];
  * ACPI-provided spi_cs_delay it normally uses has no ADT counterpart
  * known yet. */
 constexpr u32 spihidCsDelayUs = 100;
+/* SPI_RW_CHG_DELAY_US of applespi.c: pause around every write. */
+constexpr u32 spihidRwChgUs = 100;
 
 constexpr u32 spihidOffMs = 20;     /* enable low before powering on */
 constexpr u32 spihidWindowMs = 1000; /* per-mode listening window */
@@ -600,6 +617,37 @@ u32 spiHidPoll(u32 timeoutMs, spiHidReportCb cb, void *ctx, u32 maxPackets)
 		l->reasm.push(pkt, cb, ctx);
 	} while (reads < maxPackets && timerMs() < end);
 	return valid;
+}
+
+bool spiHidWrite(const struct spiHidPkt &pkt, u8 status[spihidStatusLen + 2])
+{
+	struct spiHidLink *l = &gLink;
+	constexpr u32 readLen = spihidStatusLen + spihidSlack;
+
+	memset(status, 0, readLen);
+	if (!l->up)
+		return false;
+
+	/* The transmit buffer must not alias gPkt: it is the read target. */
+	alignas(8) static u8 tx[spihidPktLen];
+	memcpy(tx, &pkt, spihidPktLen);
+
+	delayUs(spihidRwChgUs);
+	if (!spimcXfer(&l->spi, tx, nullptr, spihidPktLen, l->modeBits,
+		       true))
+		return false;
+	delayUs(spihidRwChgUs);
+	bool ok = spimcXfer(&l->spi, nullptr, status, readLen, l->modeBits);
+	/* applespi_async_write_complete waits once more before the next
+	 * transfer. */
+	delayUs(spihidRwChgUs);
+	if (!ok)
+		return false;
+
+	for (u32 off = 0; off <= spihidSlack; off++)
+		if (!memcmp(status + off, spihidStatusOk, spihidStatusLen))
+			return true;
+	return false;
 }
 
 bool SpiHidReasm::copy(const u8 *data, u32 n, u16 offset)

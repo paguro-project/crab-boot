@@ -17,6 +17,7 @@
 #include "keymap.h"
 #include "printf.h"
 #include "spiHid.h"
+#include "trackpad.h"
 #include "string.h"
 #include "sysreg.h"
 #include "ui.h"
@@ -30,7 +31,7 @@
  * between uncommitted iterations, the tag does. Lets a photo of the panel
  * identify the running image (b17 = i2c + CD3217 USB-C controller woken
  * to S0 before the USB bring-up). */
-static constexpr const char *crabBuildTag = "b21";
+static constexpr const char *crabBuildTag = "b23";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -50,10 +51,20 @@ static u64 gLoadBase;
 
 /* USB HID boot keyboard found by usbVerboseSession, pumped by pollInput. */
 struct kbdState {
-	u8 slot; /* 0 while no keyboard is configured */
-	alignas(64) u8 report[8]; /* DMA target of the interrupt transfer */
+	u8 slot = 0; /* 0 while no keyboard is configured */
+	s32 ep = -1; /* Xhci interrupt endpoint handle */
+	alignas(64) u8 report[8] = {}; /* DMA target of the transfer */
 };
 static kbdState gKbd;
+
+/* USB HID boot mouse, same arrangement. */
+struct mouseState {
+	s32 ep = -1;
+	u8 len = 0;     /* bytes asked per report */
+	u8 buttons = 0; /* last button bits */
+	alignas(64) u8 report[8] = {};
+};
+static mouseState gMouse;
 static Xhci *gUsb;
 
 static bool hidVerboseReport(u8 dev, const u8 *data, u32 len, void *ctx);
@@ -98,11 +109,123 @@ static void echoKey(const struct inputEvent &e)
 constexpr u64 scrollRepeatDelayMs = 300;
 constexpr u64 scrollRepeatMs = 30;
 
+/*
+ * Two-finger scrolling: trackpad units of centroid travel per console
+ * line. applespi.c's MacBook ranges span about 10000 units across the
+ * pad, so this is roughly one line per 1.5 % of its height.
+ */
+constexpr s32 trackpadUnitsPerLine = 150;
+static bool gTrackpad; /* multitouch mode acknowledged */
+
+/*
+ * One-finger pointer speed: trackpad units per pixel, halved for fast
+ * strokes (a simple two-step acceleration) so slow moves stay precise
+ * and a flick still crosses the panel. The first touch on hardware read
+ * 1705,2596, so the pad spans several thousand units each way.
+ */
+constexpr s32 trackpadUnitsPerPx = 4;
+constexpr s32 trackpadFastUnits = 60; /* per frame */
+
+/* USB boot mouse: pixels per count (counts are about 1/400 inch). */
+constexpr s32 mousePxPerCount = 2;
+/* Console lines per wheel notch. */
+constexpr s32 wheelLines = 3;
+
+/* Pointer motion from the trackpad, with the sub-pixel remainder kept. */
+static void trackpadPointer(const struct inputEvent &e)
+{
+	static s32 remX, remY;
+	if (e.type != InputType::motion || e.code != 1) {
+		remX = remY = 0;
+		return;
+	}
+	s32 mag = (e.dx < 0 ? -e.dx : e.dx) + (e.dy < 0 ? -e.dy : e.dy);
+	s32 gain = mag > trackpadFastUnits ? 2 : 1;
+	remX += e.dx * gain;
+	remY += e.dy * gain;
+	s32 px = remX / trackpadUnitsPerPx, py = remY / trackpadUnitsPerPx;
+	remX -= px * trackpadUnitsPerPx;
+	remY -= py * trackpadUnitsPerPx;
+	consolePointerMove(px, py);
+}
+
+/* Shows a click with the console cell under the pointer. */
+static void echoClick(u8 button)
+{
+	static const char *const names[] = { "click", "right-click",
+					     "middle-click" };
+	const char *name = button >= 1 && button <= 3 ? names[button - 1]
+						      : "button";
+	u32 col, row;
+	if (consolePointerCell(&col, &row))
+		printf("<%s %u,%u>", name, col, row);
+	else
+		printf("<%s>", name);
+	consoleFlush();
+}
+
+/*
+ * USB boot mouse report (HID 1.11 B.2): buttons, then signed x and y
+ * (+y down); byte 3 is the wheel when present (+ away from the user,
+ * linux drivers/hid/usbhid/usbmouse.c REL_WHEEL), which scrolls toward
+ * older lines like a wheel does everywhere.
+ */
+static void mouseReport(void)
+{
+	const u8 *r = gMouse.report;
+	/* Verbose: the first raw reports on screen, to tell a device that
+	 * stays silent from a decoder that drops the bytes. */
+	static u8 dumped;
+	if (dumped < 3) {
+		dumped++;
+		printf("mouse report (%u): %02x %02x %02x %02x %02x %02x "
+		       "%02x %02x\n",
+		       gMouse.len, r[0], r[1], r[2], r[3], r[4], r[5],
+		       r[6], r[7]);
+	}
+	consolePointerMove((s8)r[1] * mousePxPerCount,
+			   (s8)r[2] * mousePxPerCount);
+	if (gMouse.len >= 4 && r[3])
+		consoleScrollBy(-(s32)(s8)r[3] * wheelLines);
+	u8 changed = (u8)(r[0] ^ gMouse.buttons);
+	for (u8 b = 0; b < 3; b++)
+		if ((changed >> b) & 1 && (r[0] >> b) & 1)
+			echoClick((u8)(b + 1));
+	gMouse.buttons = r[0];
+	/* A shorter report must not replay the stale tail. */
+	memset(gMouse.report, 0, sizeof(gMouse.report));
+}
+
+/*
+ * Natural scrolling, as macOS defaults to: the text follows the fingers,
+ * so moving them up (dy < 0) brings later lines into view.
+ */
+static void trackpadScroll(const struct inputEvent &e)
+{
+	static s32 acc;
+	if (e.type != InputType::motion || e.code != 2) {
+		acc = 0; /* a new gesture starts from rest */
+		return;
+	}
+	acc -= e.dy;
+	while (acc >= trackpadUnitsPerLine) {
+		acc -= trackpadUnitsPerLine;
+		consoleScrollBy(1);
+	}
+	while (acc <= -trackpadUnitsPerLine) {
+		acc += trackpadUnitsPerLine;
+		consoleScrollBy(-1);
+	}
+}
+
 static void pollInput(void)
 {
 	if (gKbd.slot && gUsb &&
-	    gUsb->pollInterruptIn(gKbd.report, sizeof(gKbd.report)))
+	    gUsb->pollInterruptIn(gKbd.ep, gKbd.report, sizeof(gKbd.report)))
 		hidReportDefault(0, gKbd.report, sizeof(gKbd.report), nullptr);
+	if (gMouse.ep >= 0 && gUsb &&
+	    gUsb->pollInterruptIn(gMouse.ep, gMouse.report, gMouse.len))
+		mouseReport();
 
 	/* Internal keyboard/trackpad: one non-blocking pass, so
 	 * reports land in the same input ring as the USB ones. Verbose: a raw
@@ -123,6 +246,16 @@ static void pollInput(void)
 	static u64 nextRepeat; /* timerMs of the next repeated line */
 	struct inputEvent e;
 	while (InputQueue::pop(e)) {
+		if (e.type == InputType::motion || e.type == InputType::finger) {
+			trackpadScroll(e);
+			trackpadPointer(e);
+			continue;
+		}
+		if (e.type == InputType::button) {
+			if (e.state)
+				echoClick(e.code);
+			continue;
+		}
 		if (e.type != InputType::key)
 			continue;
 		s32 dir = e.code == keymapUp ? -1 : e.code == keymapDown ? 1 : 0;
@@ -497,6 +630,10 @@ static void payloadTest(struct payloadResult *r, bool showProgress)
 static bool hidVerboseReport(u8 dev, const u8 *data, u32 len, void *ctx)
 {
 	(void)ctx;
+	/* Trackpad frames come at the scan rate: show only the first few. */
+	static u32 trackpadShown;
+	if (dev == trackpadDev && trackpadShown++ >= 3)
+		return hidReportDefault(dev, data, len, ctx);
 	printf("report dev=0x%02x len=%u:", dev, len);
 	for (u32 i = 0; i < len && i < 16; i++)
 		printf(" %02x", data[i]);
@@ -528,6 +665,9 @@ static void inputVerboseSession(const struct bootArgs *ba)
 	const char *why = nullptr;
 	u32 packets = 0;
 	if (spiHidStart(&adt, &why)) {
+		printf("\ninput: trackpad init (applespi info + multitouch)...\n");
+		consoleFlush();
+		gTrackpad = trackpadInit();
 		packets = spiHidPoll(2000, hidVerboseReport, nullptr, 64);
 	} else {
 		printf("input: direct spi unavailable: %s\n", why);
@@ -851,59 +991,90 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 		return;
 	}
 
-	/* HID boot keyboard (HID 1.11 4.2, 4.3): interface class 3,
-	 * subclass 1 (boot), protocol 1 (keyboard), with an interrupt
-	 * IN endpoint. */
-	u8 kbdIface = 0xff, kbdEp = 0, kbdInterval = 0;
-	u16 kbdMps = 0;
-	bool inKbd = false;
+	/*
+	 * HID boot devices (HID 1.11 4.2, 4.3): interface class 3, subclass
+	 * 1 (boot), protocol 1 (keyboard) or 2 (mouse), each with an
+	 * interrupt IN endpoint. One device may carry both (keyboards with
+	 * a pointing interface).
+	 */
+	struct bootIface {
+		u8 iface = 0xff;
+		u8 ep = 0;
+		u8 interval = 0;
+		u16 mps = 0;
+	};
+	struct bootIface found[3]; /* indexed by the boot protocol */
+	u8 curProto = 0;
 	for (u32 d = 0; d + 2 <= total;) {
 		u32 len = cfgDesc[d];
 		if (len < 2 || d + len > total)
 			break;
 		if (cfgDesc[d + 1] == 4 && len >= 9) {
-			inKbd = cfgDesc[d + 5] == 0x03 &&
-				cfgDesc[d + 6] == 0x01 &&
-				cfgDesc[d + 7] == 0x01;
-			if (inKbd)
-				kbdIface = cfgDesc[d + 2];
-		} else if (cfgDesc[d + 1] == 5 && len >= 7 && inKbd &&
-			   !kbdEp) {
+			bool boot = cfgDesc[d + 5] == 0x03 &&
+				    cfgDesc[d + 6] == 0x01;
+			u8 proto = cfgDesc[d + 7];
+			curProto = boot && (proto == 1 || proto == 2) &&
+					   found[proto].iface == 0xff
+				? proto : 0;
+			if (curProto)
+				found[curProto].iface = cfgDesc[d + 2];
+		} else if (cfgDesc[d + 1] == 5 && len >= 7 && curProto &&
+			   !found[curProto].ep) {
 			u8 addr = cfgDesc[d + 2];
 			if ((addr & 0x80) && (cfgDesc[d + 3] & 3) == 3) {
-				kbdEp = addr & 0x0f;
-				kbdMps = (u16)(cfgDesc[d + 4] |
-					       (cfgDesc[d + 5] << 8)) &
-					 0x7ff;
-				kbdInterval = cfgDesc[d + 6];
+				struct bootIface &f = found[curProto];
+				f.ep = addr & 0x0f;
+				f.mps = (u16)(cfgDesc[d + 4] |
+					      (cfgDesc[d + 5] << 8)) & 0x7ff;
+				f.interval = cfgDesc[d + 6];
 			}
 		}
 		d += len;
 	}
 
-	/* The xHC learns about the endpoint first (Configure Endpoint),
+	/* The xHC learns about the endpoints first (Configure Endpoint),
 	 * then the device is put in the Configured state (USB 2.0
 	 * 9.4.7); interrupt endpoints stay unusable before that. */
-	bool kbd = kbdEp && !gKbd.slot &&
-		   usb.configureInterruptIn(slot, kbdEp, kbdMps, kbdInterval);
+	const struct bootIface &k = found[1];
+	const struct bootIface &m = found[2];
+	s32 kbdEp = k.ep && gKbd.ep < 0
+		? usb.configureInterruptIn(slot, k.ep, k.mps, k.interval) : -1;
+	s32 mouseEp = m.ep && gMouse.ep < 0
+		? usb.configureInterruptIn(slot, m.ep, m.mps, m.interval) : -1;
 	const u8 setConfig[8] = { 0x00, 9, cfgDesc[5], 0, 0, 0, 0, 0 };
 	if (!usb.controlTransfer(slot, setConfig, nullptr, 0, false)) {
 		printf("usb: slot %u: SET_CONFIGURATION failed\n", slot);
 		return;
 	}
-	if (!kbd)
-		return;
 
-	/* Boot protocol, so reports are the fixed 8-byte layout, and
-	 * idle 0: report only on change (HID 1.11 7.2.4, 7.2.5). */
-	const u8 setProtocol[8] = { 0x21, 0x0b, 0, 0, kbdIface, 0, 0, 0 };
-	const u8 setIdle[8] = { 0x21, 0x0a, 0, 0, kbdIface, 0, 0, 0 };
-	if (!usb.controlTransfer(slot, setProtocol, nullptr, 0, false))
-		printf("usb: slot %u: SET_PROTOCOL(boot) failed\n", slot);
-	usb.controlTransfer(slot, setIdle, nullptr, 0, false);
-	gKbd.slot = slot;
-	printf("usb: slot %u: HID boot keyboard, ep %u IN, mps %u, "
-	       "interval %u\n", slot, kbdEp, kbdMps, kbdInterval);
+	/* Boot protocol, so reports have the fixed layouts of HID 1.11
+	 * appendix B, and idle 0: report only on change (7.2.4, 7.2.5). */
+	auto bootProtocol = [&](u8 iface) {
+		const u8 setProtocol[8] = { 0x21, 0x0b, 0, 0, iface, 0, 0, 0 };
+		const u8 setIdle[8] = { 0x21, 0x0a, 0, 0, iface, 0, 0, 0 };
+		if (!usb.controlTransfer(slot, setProtocol, nullptr, 0, false))
+			printf("usb: slot %u: SET_PROTOCOL(boot) failed\n",
+			       slot);
+		usb.controlTransfer(slot, setIdle, nullptr, 0, false);
+	};
+	if (kbdEp >= 0) {
+		bootProtocol(k.iface);
+		gKbd.slot = slot;
+		gKbd.ep = kbdEp;
+		printf("usb: slot %u: HID boot keyboard, ep %u IN, mps %u, "
+		       "interval %u\n", slot, k.ep, k.mps, k.interval);
+	}
+	if (mouseEp >= 0) {
+		bootProtocol(m.iface);
+		gMouse.ep = mouseEp;
+		/* Buttons, x, y (B.2) plus the wheel byte many mice keep in
+		 * boot mode (linux drivers/hid/usbhid/usbmouse.c reads
+		 * data[3]); never more than the endpoint's packet. */
+		gMouse.len = (u8)(m.mps < sizeof(gMouse.report)
+					  ? m.mps : sizeof(gMouse.report));
+		printf("usb: slot %u: HID boot mouse, ep %u IN, mps %u, "
+		       "interval %u\n", slot, m.ep, m.mps, m.interval);
+	}
 }
 
 static void usbVerboseSession(const struct bootArgs *ba)
@@ -1017,9 +1188,14 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 		printf("FAILED at offset 0x%llx: got 0x%08x, want 0x%08x\n",
 		       r.badOffset, r.got, r.want);
 #endif
-	printf("\nM0 done. %shold the power button to shut down.\n",
-	       (gKbd.slot || hidUp() || spiHidUp()) ? "<up>/<down> scroll; " : "");
+	printf("\nM0 done. %s%shold the power button to shut down.\n",
+	       (gKbd.slot || hidUp() || spiHidUp()) ? "<up>/<down> scroll; " : "",
+	       gTrackpad ? "trackpad: one finger moves the pointer, two "
+			   "scroll; " : "");
+	if (gMouse.ep >= 0)
+		printf("USB mouse: moves the pointer, wheel scrolls.\n");
 	printf("keys: ");
+	consolePointerShow(gTrackpad || gMouse.ep >= 0);
 
 	consoleFlush();
 

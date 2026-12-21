@@ -11,6 +11,7 @@
 #include "spiHid.h"
 #include "string.h"
 #include "sysreg.h"
+#include "trackpad.h"
 
 /*
  * Shared-memory ring for the SIO SPI channels (INPUT-DRIVERS.md §3.2).
@@ -127,6 +128,9 @@ static bool hidReportToInput(u8 dev, const u8 *data, u32 len, void *ctx)
 	if (appleKbdToBoot(data, len, boot)) {
 		data = boot;
 		len = sizeof(boot);
+	} else if (dev && trackpadReport(dev, data, len)) {
+		/* Internal trackpad (dev 0 is the USB keyboard). */
+		return true;
 	}
 
 	/*
@@ -152,6 +156,8 @@ static bool hidReportToInput(u8 dev, const u8 *data, u32 len, void *ctx)
 					.code = keymapChar(prev[i], data[0]),
 					.state = 0,
 					.info = prev[i],
+					.dx = 0,
+					.dy = 0,
 				};
 				InputQueue::push(e);
 			}
@@ -164,6 +170,8 @@ static bool hidReportToInput(u8 dev, const u8 *data, u32 len, void *ctx)
 					.code = keymapChar(cur[i], data[0]),
 					.state = 1,
 					.info = cur[i],
+					.dx = 0,
+					.dy = 0,
 				};
 				InputQueue::push(e);
 			}
@@ -172,19 +180,8 @@ static bool hidReportToInput(u8 dev, const u8 *data, u32 len, void *ctx)
 		return true;
 	}
 
-	/*
-	 * Trackpad and unknown reports: one raw event carrying the device
-	 * and length; the multitouch decode lands in phase P3 once the
-	 * report format is seen on hardware (INPUT-DRIVERS.md §6.5).
-	 */
-	struct inputEvent e = {
-		.type = InputType::finger,
-		.code = dev,
-		.state = 1,
-		.info = (u16)len,
-	};
-	InputQueue::push(e);
-	return true;
+	/* Unknown reports: the verbose session shows their head. */
+	return false;
 }
 
 static void hidPrintMsg(const struct sioMsg &m)

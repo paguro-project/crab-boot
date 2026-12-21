@@ -12,8 +12,11 @@
 enum class InputType : u8 {
 	key = 1,    /* code: keymap key code, state: 1 down / 0 up,
 		       info: HID usage */
-	finger = 2, /* code: finger slot, state: 1 contact / 0 lift */
-	motion = 3, /* info: dx << 16 | dy (trackpad scroll/move) */
+	finger = 2, /* code: contacts now on the pad, state: 1 when any,
+		       info: device (raw reports: their length) */
+	motion = 3, /* code: contacts, dx/dy: centroid movement in device
+		       units, screen orientation (+x right, +y down) */
+	button = 4, /* code: 1 = primary (trackpad click), state: 1 down */
 };
 
 struct inputEvent {
@@ -21,6 +24,8 @@ struct inputEvent {
 	u8 code;
 	u8 state;
 	u16 info;
+	s16 dx; /* motion only */
+	s16 dy;
 };
 
 constexpr u32 inputRing = 64;

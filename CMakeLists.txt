@@ -170,6 +170,7 @@ add_executable(crab-boot
   src/drivers/hid.cpp
   src/drivers/input.cpp
   src/drivers/keymap.cpp
+  src/drivers/trackpad.cpp
   # drivers: xHCI host (USB ports)
   src/drivers/xhci.cpp
   src/drivers/usbhost.cpp
