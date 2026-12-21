@@ -152,6 +152,199 @@ def guid_bytes(text):
 
 GPT_ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 GPT_LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+GPT_XBOOTLDR = "BC13C2FF-59E6-4262-A352-B275FD6F7172"
+
+
+def make_fat(size, files, bits=32):
+    """FAT16/32 image (Microsoft FAT spec 1.03) holding `files`
+    ({"/dir/name": bytes}), written here independently of crab-boot's
+    reader. 512-byte sectors and clusters; names that are not plain
+    upper-case 8.3 get VFAT long-name entries."""
+    bps, spc = 512, 1
+    total = size // bps
+    nfats = 2
+    rsvd = 32 if bits == 32 else 1
+    root_ent = 0 if bits == 32 else 512
+    root_secs = root_ent * 32 // bps
+    ent = 4 if bits == 32 else 2
+    fatsz = 1
+    while True:
+        clusters = (total - rsvd - nfats * fatsz - root_secs) // spc
+        need = -(-((clusters + 2) * ent) // bps)
+        if need <= fatsz:
+            break
+        fatsz = need
+    assert (clusters >= 65525) == (bits == 32), clusters
+    data_off = (rsvd + nfats * fatsz + root_secs) * bps
+    img = bytearray(size)
+    fat = [0] * (clusters + 2)
+    fat[0] = 0x0FFFFFF8 if bits == 32 else 0xFFF8
+    fat[1] = 0x0FFFFFFF if bits == 32 else 0xFFFF
+    eoc = 0x0FFFFFFF if bits == 32 else 0xFFFF
+    nxt = [2]
+
+    def alloc(data):
+        n = max(1, -(-len(data) // bps))
+        first = nxt[0]
+        for i in range(n):
+            fat[first + i] = first + i + 1 if i < n - 1 else eoc
+        nxt[0] += n
+        off = data_off + (first - 2) * bps
+        img[off:off + len(data)] = data
+        return first
+
+    serial = [0]
+
+    def short_and_lfn(name, attr, clus, size_):
+        base, _, ext = name.partition(".")
+        plain = (name.upper() == name and 0 < len(base) <= 8 and
+                 len(ext) <= 3 and name.count(".") <= 1 and
+                 all(c.isalnum() or c in "_-~" for c in base + ext))
+        if plain:
+            short = base.ljust(8).encode() + ext.ljust(3).encode()
+        else:
+            serial[0] += 1
+            short = f"LFN~{serial[0]:04d}".encode() + b"   "
+        e = bytearray(32)
+        e[0:11] = short
+        e[11] = attr
+        e[20:22] = struct.pack("<H", clus >> 16)
+        e[26:28] = struct.pack("<H", clus & 0xFFFF)
+        e[28:32] = struct.pack("<I", size_)
+        if plain:
+            return bytes(e)
+        s = 0
+        for b in short:
+            s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+        u = [ord(c) for c in name] + [0]
+        while len(u) % 13:
+            u.append(0xFFFF)
+        parts = [u[i:i + 13] for i in range(0, len(u), 13)]
+        out = b""
+        for seq in range(len(parts), 0, -1):
+            ch = parts[seq - 1]
+            le = bytearray(32)
+            le[0] = seq | (0x40 if seq == len(parts) else 0)
+            le[11] = 0x0F
+            le[13] = s
+            for i, at in enumerate([1, 3, 5, 7, 9, 14, 16, 18, 20, 22,
+                                    24, 28, 30]):
+                le[at:at + 2] = struct.pack("<H", ch[i])
+            out += bytes(le)
+        return out + bytes(e)
+
+    tree = {}
+    for path, data in files.items():
+        node = tree
+        bits_ = [x for x in path.split("/") if x]
+        for d in bits_[:-1]:
+            node = node.setdefault(d, {})
+        node[bits_[-1]] = data
+
+    def write_dir(node, parent_clus, is_root):
+        entries = []
+        for name, val in node.items():
+            if isinstance(val, dict):
+                entries.append((name, 0x10, val))
+            else:
+                entries.append((name, 0x20, val))
+        # Children first, so their clusters are known.
+        raw = []
+        for name, attr, val in entries:
+            if attr == 0x10:
+                raw.append((name, attr, None, val))
+            else:
+                raw.append((name, attr, alloc(val), len(val)))
+        # Reserve this directory's clusters before the subdirectories.
+        est = 2 + sum(1 + (len(n) + 12) // 13 for n, *_ in raw)
+        own = None
+        if not (is_root and bits != 32):
+            own = alloc(bytes(max(est * 32, bps)))
+        body = b""
+        if not is_root:
+            dot = bytearray(32)
+            dot[0:11] = b".          "
+            dot[11] = 0x10
+            dot[26:28] = struct.pack("<H", own & 0xFFFF)
+            dot[20:22] = struct.pack("<H", own >> 16)
+            dd = bytearray(32)
+            dd[0:11] = b"..         "
+            dd[11] = 0x10
+            pc = 0 if parent_clus is None else parent_clus
+            dd[26:28] = struct.pack("<H", pc & 0xFFFF)
+            dd[20:22] = struct.pack("<H", pc >> 16)
+            body += bytes(dot) + bytes(dd)
+        for name, attr, clus, val in raw:
+            if attr == 0x10:
+                clus = write_dir(val, None if is_root else own, False)
+                body += short_and_lfn(name, 0x10, clus, 0)
+            else:
+                body += short_and_lfn(name, attr, clus, val)
+        if own is None:
+            off = data_off - root_secs * bps
+            assert len(body) <= root_secs * bps
+            img[off:off + len(body)] = body
+            return 0
+        off = data_off + (own - 2) * bps
+        assert len(body) <= est * 32 + bps
+        img[off:off + len(body)] = body
+        return own
+
+    root = write_dir(tree, None, True)
+    bs = bytearray(512)
+    bs[0:3] = b"\xEB\x58\x90"
+    bs[3:11] = b"MSWIN4.1"
+    struct.pack_into("<HBHBHHBH", bs, 11, bps, spc, rsvd, nfats, root_ent,
+                     total if total < 0x10000 and bits != 32 else 0,
+                     0xF8, 0 if bits == 32 else fatsz)
+    struct.pack_into("<I", bs, 32, total if (total >= 0x10000 or
+                                             bits == 32) else 0)
+    if bits == 32:
+        struct.pack_into("<IHHIHH", bs, 36, fatsz, 0, 0, root, 1, 6)
+        bs[64], bs[66] = 0x80, 0x29
+        bs[71:82] = b"CRABTEST   "
+        bs[82:90] = b"FAT32   "
+    else:
+        bs[36], bs[38] = 0x80, 0x29
+        bs[43:54] = b"CRABTEST   "
+        bs[54:62] = b"FAT16   "
+    bs[510:512] = b"\x55\xaa"
+    img[0:512] = bs
+    fat_bytes = b"".join(struct.pack("<I" if bits == 32 else "<H", v)
+                         for v in fat)
+    for i in range(nfats):
+        off = (rsvd + i * fatsz) * bps
+        img[off:off + len(fat_bytes)] = fat_bytes
+    return img
+
+
+# Boot Loader Specification test content (crab-boot lists, never loads).
+BLS_ESP = {
+    "/loader/loader.conf": b"timeout 3\n",
+    "/loader/entries/debian-6.19.0-1-arm64.conf":
+        b"title   Debian GNU/Linux 13\nversion 6.19.0-1-arm64\n"
+        b"sort-key debian\nlinux   /debian/vmlinuz-6.19.0-1-arm64\n"
+        b"initrd  /debian/initrd.img-6.19.0-1-arm64\n"
+        b"options root=UUID=1234 rw quiet\n",
+    "/loader/entries/debian-6.12.0-3-arm64.conf":
+        b"title   Debian GNU/Linux 13\nversion 6.12.0-3-arm64\n"
+        b"sort-key debian\nlinux   /debian/vmlinuz-6.12.0-3-arm64\n"
+        # Long enough to span two 512-byte clusters.
+        + b"# " + b"x" * 600 + b"\noptions root=UUID=1234 rw\n",
+    "/loader/entries/fedora-x86.conf":
+        b"title Fedora (x86_64)\narchitecture x64\n"
+        b"linux /fedora/vmlinuz\n",
+    "/loader/entries/gone.conf":
+        b"title Old kernel\nlinux /old/vmlinuz-5.10\n",
+    "/debian/vmlinuz-6.19.0-1-arm64": b"\x4d\x5a" + bytes(70000),
+    "/debian/initrd.img-6.19.0-1-arm64": bytes(1000),
+    "/debian/vmlinuz-6.12.0-3-arm64": b"\x4d\x5a" + bytes(5000),
+}
+BLS_XBOOTLDR = {
+    "/boot/Image-6.13-asahi": b"\x4d\x5a" + bytes(3000),
+    "/VMLINUZ": b"\x4d\x5a" + bytes(100),
+    "/README.TXT": b"not a kernel\n",
+}
 
 
 def make_gpt_disk(size, parts=None):
@@ -169,6 +362,16 @@ def make_gpt_disk(size, parts=None):
     if parts is None:
         parts = [(GPT_ESP, 2048, 2048 + 4095, "EFI system"),
                  (GPT_LINUX, 2048 + 4096, -1, "Linux root")]
+    contents = {}
+    if parts == "bls":
+        # ESP: FAT32 with BLS entries; XBOOTLDR: FAT16, kernels by name.
+        esp_first, esp_n = 2048, 40 << 11
+        xb_first, xb_n = esp_first + esp_n, 8 << 11
+        parts = [(GPT_ESP, esp_first, esp_first + esp_n - 1, "EFI system"),
+                 (GPT_XBOOTLDR, xb_first, xb_first + xb_n - 1, "XBOOTLDR"),
+                 (GPT_LINUX, xb_first + xb_n, -1, "Linux root")]
+        contents[esp_first] = make_fat(esp_n * 512, BLS_ESP, 32)
+        contents[xb_first] = make_fat(xb_n * 512, BLS_XBOOTLDR, 16)
     mbr = bytearray(512)
     mbr[446 + 4] = 0xEE
     mbr[446 + 8:446 + 12] = struct.pack("<I", 1)
@@ -199,6 +402,8 @@ def make_gpt_disk(size, parts=None):
     backup_array = (blocks - 1 - array_blocks) * bs
     disk[backup_array:backup_array + len(array)] = array
     disk[(blocks - 1) * bs:] = header(blocks - 1, 1, blocks - 1 - array_blocks)
+    for lba, data in contents.items():
+        disk[lba * bs:lba * bs + len(data)] = data
     return disk
 
 
@@ -278,6 +483,10 @@ def main():
                          "disk without a GPT on the same hub port, press "
                          "R, then put the GPT disk back and press R again; "
                          "each R must change the panel")
+    ap.add_argument("--bls", action="store_true",
+                    help="put FAT32 (ESP, Boot Loader Specification "
+                         "entries) and FAT16 (XBOOTLDR, kernels by name) "
+                         "partitions on the USB drive")
     ap.add_argument("--no-drive", action="store_true",
                     help="leave the usb-storage drive off the hub, to see "
                          "the menu's USB topology line")
@@ -344,7 +553,8 @@ def main():
         if with_xhci:
             # qemu-xhci on the virt PCIe root; the stub assigns its BAR0.
             usb_disk = os.path.join(tmp, "usb.bin")
-            disk = make_gpt_disk(8 << 20)
+            disk = (make_gpt_disk(64 << 20, "bls") if args.bls
+                    else make_gpt_disk(8 << 20))
             if args.gpt_damage != "none":
                 disk[512 + 40] ^= 0xFF  # primary: header CRC fails
             if args.gpt_damage == "both":

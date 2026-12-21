@@ -34,12 +34,13 @@ reference with file:line citations):
 
 | Stage | Work | Status |
 | --- | --- | --- |
-| E0 | `bootEntry` model; menu screen as a startup-picker grid (Linux/macOS icons, name and origin under each, rounded selection, Continue button; arrows, Enter, click to choose and click again to select, R to scan again); macOS entry with the Startup Options hint; notice when the SSD is not read; demo entries with `crab-menu-demo` | done (QEMU `--menu-test`) |
-| E1 | xHCI bulk IN/OUT endpoints (chained TRBs split at 64 KiB boundaries, TD Size, bytes moved from the event, stall/timeout recovery) | done in QEMU |
-| E2 | USB mass storage, Bulk-Only Transport + SCSI (INQUIRY, TEST UNIT READY + REQUEST SENSE, READ CAPACITY 10/16, READ 10/16); reset recovery; read-only | done in QEMU (`usb` scenario prints LBA 0, 1 and the last) |
-| E3 | GPT: protective MBR, header and entry-array CRC32, backup header when the primary is damaged; partition list (verbose) and count (menu) | done in QEMU (`--gpt-damage primary/both`) |
-| E4 | FAT32 read-only; Boot Loader Specification entries (`loader/entries/*.conf`), `Image*`/`vmlinuz*` fallback | — |
-| E5 | Real entries in the menu; R finds an SSD plugged in later | — |
+| E0 | `bootEntry` model; menu screen as a startup-picker grid (Linux/macOS icons, name and origin under each, rounded selection, Continue button; arrows, Enter, click to choose and click again to select, R to scan again); macOS entry with the Startup Options hint; notice when the drive is not read; demo entries with `crab-menu-demo` | done, j313 |
+| E1 | xHCI bulk IN/OUT endpoints (chained TRBs split at 64 KiB boundaries, TD Size, bytes moved from the event, stall/timeout recovery) | done, j313 |
+| E2 | USB mass storage, Bulk-Only Transport + SCSI (INQUIRY, TEST UNIT READY + REQUEST SENSE, READ CAPACITY 10/16, READ 10/16); reset recovery; read-only | done, j313 (drive behind the USB-C hub) |
+| E3 | GPT: protective MBR, header and entry-array CRC32, backup header when the primary is damaged | done, j313 |
+| E3b | Hub robustness: reset recovery and retries, long connect wait (USB 3 drive falling back to USB 2), R re-checks hub ports (unplug, swap); USB topology in the menu when no drive is found | done, j313 (`--swap-test`, `--no-drive`) |
+| E4 | FAT12/16/32 read-only with long names; Boot Loader Specification type #1 entries (`/loader/entries/NAME.conf` on ESP/XBOOTLDR/basic data partitions: title, version, sort-key, linux, initrd, devicetree, options, architecture), kernel file checked; `Image*`/`vmlinuz*` in `/` and `/boot` when a partition has no entries; systemd-boot order; per-partition notice when nothing is found | done in QEMU (`--bls`) |
+| E5 | Load the selected kernel (and initrd, device tree) from the drive and start it | — |
 
 macOS is never started by crab-boot: the unmodified system only boots
 through Apple's chain, and crab-boot does not write the NVRAM to ask iBoot

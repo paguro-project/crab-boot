@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #pragma once
 
+#include "bls.h"
 #include "gpt.h"
 #include "types.h"
 
@@ -8,8 +9,9 @@
  * What the boot menu lists. crab-boot only finds and shows systems: it
  * loads nothing and writes nothing (no NVRAM, no disk writes).
  *
- * - kernel: a Linux kernel found on the external SSD (from E4 on: Boot
- *   Loader Specification entries on a FAT32 partition).
+ * - kernel: a Linux kernel found on the external drive: a Boot Loader
+ *   Specification entry on a FAT partition, or a kernel image found by
+ *   its file name.
  * - macos: the unmodified macOS. crab-boot cannot start it (iBoot and the
  *   Secure Enclave only start macOS through Apple's own boot chain), so
  *   the entry explains how to reach Apple's startup picker.
@@ -42,6 +44,9 @@ struct driveView {
 	u64 bytes;
 	GptStatus gpt;
 	const struct gptTable *table; /* valid when gpt == ok */
+	const struct blsEntry *kernels; /* found on its FAT partitions */
+	u32 kernelCount;
+	const char *partNote; /* what each partition held, for the notice */
 };
 
 /*

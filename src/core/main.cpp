@@ -25,6 +25,9 @@
 #include "usbhost.h"
 #include "usbStorage.h"
 #include "gpt.h"
+#include "bls.h"
+#include "fat.h"
+#include "entries.h"
 #include "wdt.h"
 #include "xhci.h"
 
@@ -34,7 +37,7 @@
  * between uncommitted iterations, the tag does. Lets a photo of the panel
  * identify the running image (b17 = i2c + CD3217 USB-C controller woken
  * to S0 before the USB bring-up). */
-static constexpr const char *crabBuildTag = "b33";
+static constexpr const char *crabBuildTag = "b34";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -78,7 +81,6 @@ static Xhci *gUsb;
 static struct {
 	const char *failed;   /* bring-up stage that failed, or null */
 	u32 ports, connected, devices;
-	u8 lastClass;         /* first interface class of the last device */
 	bool mscSeen;
 	const char *mscError; /* why the drive was not usable */
 	char enumError[64];   /* first enumeration failure */
@@ -926,6 +928,82 @@ static void driveReadGpt(void)
 	gGptStatus = gptRead(driveRead, &gDrive, i.blockSize, i.blocks, gGpt);
 }
 
+/* Kernels on the drive's FAT partitions, and a line per partition on
+ * what it held (shown when none is found). */
+static struct blsEntry gKernels[bootMaxEntries - 1];
+static u32 gKernelCount;
+static char gPartNote[192];
+
+static void notePart(const char *fmt, ...)
+{
+	sizeT n = strlen(gPartNote);
+	if (n + 4 >= sizeof(gPartNote))
+		return;
+	if (n) {
+		memcpy(gPartNote + n, "   ", 4);
+		n += 3;
+	}
+	vaList ap;
+	__builtin_va_start(ap, fmt);
+	vsnprintf(gPartNote + n, sizeof(gPartNote) - n, fmt, ap);
+	__builtin_va_end(ap);
+}
+
+/*
+ * E4: mount each EFI System, XBOOTLDR or basic data partition as FAT
+ * (read-only) and collect its Boot Loader Specification entries, or its
+ * kernel images by name when it has none.
+ */
+static void driveScanKernels(void)
+{
+	gKernelCount = 0;
+	gPartNote[0] = 0;
+	if (!gDrive.ready() || gGptStatus != GptStatus::ok)
+		return;
+	const struct usbStorageInfo &i = gDrive.info();
+	const u32 max = sizeof(gKernels) / sizeof(gKernels[0]);
+	for (u32 k = 0; k < gGpt.count; k++) {
+		const struct gptPart &p = gGpt.parts[k];
+		if (p.type != GptType::efiSystem && p.type != GptType::xbootldr &&
+		    p.type != GptType::basicData) {
+			notePart("Part. %u: %s", p.index, gptTypeName(p.type));
+			continue;
+		}
+		struct fatVolume v;
+		FatStatus st = fatMount(v, driveRead, &gDrive, i.blockSize,
+					p.firstLba, p.lastLba - p.firstLba + 1);
+		if (st != FatStatus::ok) {
+			notePart("Part. %u: %s, %s", p.index,
+				 gptTypeName(p.type), fatStatusName(st));
+			continue;
+		}
+		struct blsPartInfo info;
+		u32 before = gKernelCount;
+		if (!blsScan(v, p.index, gKernels, max, &gKernelCount, info)) {
+			notePart("Part. %u: FAT%u, read error", p.index, v.bits);
+			continue;
+		}
+		printf("e4: part %u FAT%u: %u entries, %u skipped, %u kernels\n",
+		       p.index, v.bits, info.entries, info.skipped,
+		       gKernelCount - before);
+		if (info.entries)
+			notePart("Part. %u: FAT%u, %u entr%s for other systems",
+				 p.index, v.bits, info.skipped,
+				 info.skipped == 1 ? "y" : "ies");
+		else if (info.hasDir)
+			notePart("Part. %u: FAT%u, loader/entries is empty",
+				 p.index, v.bits);
+		else
+			notePart("Part. %u: FAT%u, no loader/entries", p.index,
+				 v.bits);
+	}
+	blsSort(gKernels, gKernelCount);
+	for (u32 k = 0; k < gKernelCount; k++)
+		printf("e4: %s  part %u  %s%s\n", gKernels[k].title,
+		       gKernels[k].part, gKernels[k].linux,
+		       gKernels[k].missing ? " (missing)" : "");
+}
+
 /*
  * R2 first light: identify the drive and read its first and last
  * blocks. The data is only shown; nothing is written to the drive.
@@ -953,6 +1031,7 @@ static void driveAttach(Xhci &usb, u8 slot, u8 iface, s32 in, s32 out)
 		printBytes("usb: last lba:", block);
 
 	driveReadGpt();
+	driveScanKernels();
 	printf("gpt: %s%s\n", gptStatusName(gGptStatus),
 	       gGpt.backup ? " (primary damaged, using the backup)" : "");
 	for (u32 k = 0; k < gGpt.count; k++) {
@@ -1137,8 +1216,11 @@ static void usbRelease(Xhci &usb, u8 slot)
 		for (u8 p = 1; p <= gHubs[h].ports; p++)
 			usbRelease(usb, gHubs[h].child[p]);
 	}
+	if (gUsbDiag.devices)
+		gUsbDiag.devices--;
 	if (gDrive.slot() == slot) {
 		gDrive.detach();
+		gKernelCount = 0;
 		gGptStatus = GptStatus::noGpt;
 		gGpt = {};
 		gUsbDiag.mscSeen = false;
@@ -1277,11 +1359,10 @@ static bool usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth,
 	printf("usb: slot %u: config %u bytes, %u interfaces\n", slot, total,
 	       cfgDesc[4]);
 	gUsbDiag.devices++;
-	/* Interface class of the first interface descriptor. */
+	/* Device class, else that of the first interface descriptor. */
 	u8 cls = devDesc[4];
 	for (u32 d = 0; d + 9 <= total && cfgDesc[d] >= 2; d += cfgDesc[d])
 		if (cfgDesc[d + 1] == 4) {
-			gUsbDiag.lastClass = cfgDesc[d + 5];
 			if (!cls)
 				cls = cfgDesc[d + 5];
 			break;
@@ -1643,9 +1724,8 @@ static const char *usbReason(void)
 			 gUsbDiag.mscError ? gUsbDiag.mscError : "unusable");
 	else
 		snprintf(buf, sizeof(buf), "USB: %u device(s) on %u port(s), "
-			 "none is a drive (last class 0x%02x).",
-			 gUsbDiag.devices, gUsbDiag.connected,
-			 gUsbDiag.lastClass);
+			 "none is a drive.",
+			 gUsbDiag.devices, gUsbDiag.connected);
 	return buf;
 }
 
@@ -1656,9 +1736,11 @@ static void menuScan(struct bootScan &out)
 	usbRescanHubs();
 	if (gDrive.ready()) {
 		driveReadGpt(); /* R: the table may have changed */
+		driveScanKernels();
 		const struct usbStorageInfo &i = gDrive.info();
 		view = { i.vendor, i.product, i.blocks * i.blockSize,
-			 gGptStatus, &gGpt };
+			 gGptStatus, &gGpt, gKernels, gKernelCount,
+			 gPartNote };
 		drive = &view;
 	}
 	bootScanRun(out, gMenuDemo, drive, usbReason(), gUsbTree);

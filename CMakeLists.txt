@@ -187,6 +187,8 @@ add_executable(crab-boot
   src/ui/pointer.cpp
   # storage: partition tables and file systems (read-only)
   src/storage/gpt.cpp
+  src/storage/fat.cpp
+  src/storage/bls.cpp
   # menu: boot entry discovery and the boot menu
   src/menu/entries.cpp
   src/menu/menu.cpp

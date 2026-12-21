@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Boot entry discovery. Up to stage E3 the external drive is identified
- * and its partition table read, but no file system yet (FAT32 comes in
- * E4), so the scan reports what it saw, plus the macOS entry. The demo
- * set stands in for real kernels.
+ * Boot entry discovery: the kernels found on the external drive (read by
+ * the caller: GPT, FAT, Boot Loader Specification entries), then the
+ * macOS entry, plus a notice on what the scan saw. The demo set stands
+ * in for real kernels under QEMU.
  */
 
 #include "entries.h"
@@ -57,13 +57,46 @@ static void driveNotice(struct bootScan &out, const struct driveView *d,
 			 "Only drives with a GUID partition table are read.");
 		return;
 	}
+	u32 n = d->kernelCount;
+	for (u32 i = 0; i < n; i++) {
+		const struct blsEntry &k = d->kernels[i];
+		char detail[96];
+		const char *base = strrchr(k.linux, '/');
+		base = base ? base + 1 : k.linux;
+		if (k.missing)
+			snprintf(detail, sizeof(detail),
+				 "Part. %u: kernel missing", k.part);
+		else if (k.version[0] && !k.fallback)
+			snprintf(detail, sizeof(detail), "Part. %u, %s", k.part,
+				 k.version);
+		else if (k.fallback)
+			/* The title is the file name: show its folder. */
+			snprintf(detail, sizeof(detail), "Part. %u, %.*s",
+				 k.part,
+				 (int)(base - k.linux > 1 ? base - k.linux - 1 : 1),
+				 k.linux);
+		else
+			snprintf(detail, sizeof(detail), "Part. %u, %s", k.part,
+				 base);
+		add(out, EntryKind::kernel, k.title, detail);
+	}
+	const char *table = d->table->backup ? " (backup table)" : "";
+	if (!n) {
+		out.warn = true;
+		snprintf(out.notice, sizeof(out.notice),
+			 "External Drive %s %s, %s%s: no Linux kernel found",
+			 d->vendor, d->product, size, table);
+		snprintf(out.hint, sizeof(out.hint), "%s",
+			 d->partNote && d->partNote[0]
+				 ? d->partNote
+				 : "No partition holds a FAT file system.");
+		return;
+	}
 	snprintf(out.notice, sizeof(out.notice),
-		 "External Drive %s %s, %s: %u partition%s%s", d->vendor,
-		 d->product, size, d->table->count,
-		 d->table->count == 1 ? "" : "s",
-		 d->table->backup ? " (backup table)" : "");
+		 "External Drive %s %s, %s%s: %u kernel%s", d->vendor,
+		 d->product, size, table, n, n == 1 ? "" : "s");
 	snprintf(out.hint, sizeof(out.hint),
-		 "Reading the files on them is not supported yet.");
+		 "Starting a kernel is not implemented yet.");
 }
 
 void bootScanRun(struct bootScan &out, bool demo,
@@ -84,6 +117,9 @@ void bootScanRun(struct bootScan &out, bool demo,
 		driveNotice(out, drive, noDriveReason, noDriveDetail);
 	}
 
+	/* The macOS entry is always last and always present. */
+	if (out.count == bootMaxEntries)
+		out.count--;
 	add(out, EntryKind::macos, "macOS",
 	    "Apple Startup Options");
 }
