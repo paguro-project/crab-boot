@@ -27,8 +27,23 @@ reference with file:line citations):
 | R1  | Minimal xHCI host (U1–U2): core soft reset, host mode, HCE, port power/VBUS, port state polling, enumeration, descriptor dump                                                                     | QEMU: `qemu-xhci` + virtual keyboard; hardware: "port up at speed X" with any device plugged                                            |
 | R2  | USB storage: MSC bulk-only transport (UAS later), GPT parse, FAT32 read; locate the kernel and initrd on the SSD                                                                                  | QEMU: virtual disk; hardware: file list from the external SSD on the console                                                            |
 | R3  | Input: shared `hid.c` report decoder; USB HID keyboard/mouse (U3); internal SPI HID (P1–P3); `input.c` event ring                                                                                 | type on the built-in and on a USB keyboard; touchpad moves a cursor                                                                     |
-| R4  | Boot menu: list the kernels found on the scanned partitions; arrows/Enter plus a mouse cursor; handoff with `src/dt.c` + arm64 protocol (the removed `linux.c` is revived from history `38491c8`) | select an entry on the M1 and boot Linux from the SSD                                                                                   |
+| R4  | Boot menu: list the kernels found on the scanned partitions and the macOS entry; arrows/Enter plus a mouse cursor. Listing only: no kernel is loaded, nothing is written (no NVRAM, no disk writes). Stages below | the menu on the M1 lists the kernels of the external SSD                                                                                 |
 | R5  | Internal NVMe (PCIe + Apple ANS) and booting from the internal disk (M5); optional UAS and hubs                                                                                                   | —                                                                                                                                       |
+
+## R4 stages
+
+| Stage | Work | Status |
+| --- | --- | --- |
+| E0 | `bootEntry` model; menu screen as a startup-picker grid (Linux/macOS icons, name and origin under each, rounded selection, Continue button; arrows, Enter, click to choose and click again to select, R to scan again); macOS entry with the Startup Options hint; notice when the SSD is not read; demo entries with `crab-menu-demo` | done (QEMU `--menu-test`) |
+| E1 | xHCI bulk IN/OUT endpoints (chained TRBs split at 64 KiB boundaries, TD Size, bytes moved from the event, stall/timeout recovery) | done in QEMU |
+| E2 | USB mass storage, Bulk-Only Transport + SCSI (INQUIRY, TEST UNIT READY + REQUEST SENSE, READ CAPACITY 10/16, READ 10/16); reset recovery; read-only | done in QEMU (`usb` scenario prints LBA 0, 1 and the last) |
+| E3 | GPT: protective MBR, header and entry-array CRC32, backup header when the primary is damaged; partition list (verbose) and count (menu) | done in QEMU (`--gpt-damage primary/both`) |
+| E4 | FAT32 read-only; Boot Loader Specification entries (`loader/entries/*.conf`), `Image*`/`vmlinuz*` fallback | — |
+| E5 | Real entries in the menu; R finds an SSD plugged in later | — |
+
+macOS is never started by crab-boot: the unmodified system only boots
+through Apple's chain, and crab-boot does not write the NVRAM to ask iBoot
+for it. Its entry points to Apple's startup picker instead.
 
 ## Ordering rationale
 

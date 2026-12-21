@@ -35,6 +35,14 @@ brew install qemu      # optional, for the emulated test
 cmake --preset default                    # configure into build/ (Ninja + aarch64-none-elf toolchain)
 cmake --build --preset default            # produces build/crab-boot.elf and build/crab-boot.bin
 cmake --build --preset qemu-test          # runs under QEMU, saves build/qemu-*.png
+```
+
+The boot menu only shows in a build without `CRAB_VERBOSE` (or with Tab at the end of the verbose dump). Its QEMU test drives it with keys, the mouse and a click over a set of demo entries:
+
+```sh
+cmake -S . -B build-menu -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64-none-elf.cmake -DCRAB_VERBOSE=OFF
+cmake --build build-menu
+python3 -I tests/qemu/run.py --image build-menu/crab-boot.bin --menu-test --boot-wait 30 --out build-menu/qemu-menu.png
 cmake --build --preset deploy             # copies the image + install script to /Volumes/PaguroBoot
 ```
 
@@ -70,20 +78,30 @@ src/core/         entry, self-relocation, exception vectors, boot flow,
 src/mach/         Apple Silicon machine layer: ADT reader, framebuffer,
                   T8103 watchdogs, GPIO/pin controller
 src/console/      full-screen text console and anti-aliased text
-src/ui/           boot screen: logo, progress bar, status line
+src/ui/           boot screen: logo, progress bar, status line; pointer
+                  overlay shared with the console
+src/menu/         boot menu: entry discovery (bootScanRun) and the menu
+                  screen, a startup-picker grid of icons (keys, trackpad/
+                  mouse pointer, Continue button)
 src/dt/           device tree fix-ups for Linux + vendored libfdt
                   (dtc v1.8.1, BSD-2-Clause)
+src/storage/      partition tables (GPT), read-only
 src/drivers/      input stack: SIO mailbox, DART, SPI HID transport,
-                  HID report decoding, trackpad, input events
+                  HID report decoding, trackpad, input events; xHCI host
+                  (control, interrupt, bulk), USB mass storage (BOT/SCSI,
+                  read-only)
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
 tests/qemu/       emulated test with a synthetic iBoot handoff
-tools/png2c.py    PNG to C array for the logo (Python standard library only)
+tools/png2c.py    PNG to C array for the logo, and RLE with alpha for the
+                  menu icons (Python standard library only)
+tools/icongen.swift  draws assets/icons/*.png (CoreGraphics, run by hand)
 tools/fontgen.swift  font to glyph atlas (CoreText, macOS)
-assets/           boot logo and fonts (Fira Sans, Fira Code: SIL OFL 1.1)
+assets/           boot logo, menu icons (icons/) and fonts (Fira Sans,
+                  Fira Code: SIL OFL 1.1)
 ```
 
 ## License
 
 GPL-2.0. See [`LICENSE`](LICENSE).
 
-The fonts in `assets/fonts/` (Fira Sans, Fira Code) are under the SIL Open Font License 1.1; their license texts are next to them. The logo in `assets/` belongs to the Paguro project.
+The fonts in `assets/fonts/` (Fira Sans, Fira Code) are under the SIL Open Font License 1.1; their license texts are next to them. The logo in `assets/` belongs to the Paguro project. The menu icons in `assets/icons/` are original drawings made by `tools/icongen.swift` (GPL-2.0); Apple's logo and macOS artwork are Apple's trademarks and are not included. Other icons can be used through `CRAB_ICON_LINUX` and `CRAB_ICON_MACOS` (256x256 RGBA PNG).

@@ -55,11 +55,36 @@ set(CRAB_LOGO_SRC ${CMAKE_BINARY_DIR}/generated/logo.cpp)
 add_custom_command(
   OUTPUT ${CRAB_LOGO_SRC}
   COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py
-          --bg ${CRAB_UI_BG} --name logo ${CRAB_LOGO} ${CRAB_LOGO_SRC}
+          --bg ${CRAB_UI_BG} --name logo --section .assets
+          ${CRAB_LOGO} ${CRAB_LOGO_SRC}
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py ${CRAB_LOGO}
   COMMENT "Converting the boot logo"
   VERBATIM
 )
+
+# Boot menu icons (256x256 RGBA PNG), kept with their alpha and run-length
+# encoded: the menu draws them over the background and over the selection.
+# The defaults are drawn by tools/icongen.swift.
+set(CRAB_ICON_LINUX ${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/linux.png CACHE FILEPATH
+    "Boot menu icon for Linux kernels (8-bit RGBA PNG)")
+set(CRAB_ICON_MACOS ${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/macos.png CACHE FILEPATH
+    "Boot menu icon for macOS (8-bit RGBA PNG)")
+set(CRAB_ICON_SOURCES)
+foreach(icon IN ITEMS "iconLinux|${CRAB_ICON_LINUX}" "iconMacos|${CRAB_ICON_MACOS}")
+  string(REPLACE "|" ";" icon "${icon}")
+  list(GET icon 0 icon_name)
+  list(GET icon 1 icon_png)
+  set(icon_c ${CMAKE_BINARY_DIR}/generated/${icon_name}.cpp)
+  add_custom_command(
+    OUTPUT ${icon_c}
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py
+            --rle --name ${icon_name} --section .assets ${icon_png} ${icon_c}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/png2c.py ${icon_png}
+    COMMENT "Converting the ${icon_name} menu icon"
+    VERBATIM
+  )
+  list(APPEND CRAB_ICON_SOURCES ${icon_c})
+endforeach()
 
 # Fonts are rasterized at build time by a small CoreText tool (macOS), into
 # anti-aliased glyph atlases. Sizes are in pixels for the 2560x1600 panel.
@@ -141,7 +166,7 @@ set_source_files_properties(${CRAB_LIBFDT_SOURCES} PROPERTIES
 
 # The generated logo/face TUs are data-only: their symbols are referenced
 # from other translation units, which -Wunused-const-variable cannot see.
-set_source_files_properties(${CRAB_LOGO_SRC} ${CRAB_FACE_SOURCES} PROPERTIES
+set_source_files_properties(${CRAB_LOGO_SRC} ${CRAB_FACE_SOURCES} ${CRAB_ICON_SOURCES} PROPERTIES
   COMPILE_OPTIONS "-Wno-unused-const-variable")
 
 add_executable(crab-boot
@@ -159,6 +184,12 @@ add_executable(crab-boot
   src/console/console.cpp
   src/console/text.cpp
   src/ui/ui.cpp
+  src/ui/pointer.cpp
+  # storage: partition tables and file systems (read-only)
+  src/storage/gpt.cpp
+  # menu: boot entry discovery and the boot menu
+  src/menu/entries.cpp
+  src/menu/menu.cpp
   # dt: device tree fix-ups
   src/dt/dt.cpp
   ${CRAB_LIBFDT_SOURCES}
@@ -174,10 +205,12 @@ add_executable(crab-boot
   # drivers: xHCI host (USB ports)
   src/drivers/xhci.cpp
   src/drivers/usbhost.cpp
+  src/drivers/usbStorage.cpp
   src/drivers/i2c.cpp
   src/drivers/hpm.cpp
-  # generated: logo and font atlases
+  # generated: logo, menu icons and font atlases
   ${CRAB_LOGO_SRC}
+  ${CRAB_ICON_SOURCES}
   ${CRAB_FACE_SOURCES}
   # optional: size-test payload
   ${CRAB_TEST_SOURCES}
@@ -198,6 +231,8 @@ target_include_directories(crab-boot PRIVATE
   src/mach
   src/console
   src/ui
+  src/menu
+  src/storage
   src/dt
   src/dt/libfdt
   src/drivers

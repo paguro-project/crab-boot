@@ -71,6 +71,18 @@ SECTIONS
 	}
 
 	/*
+	 * Large read-only pictures (boot logo, menu icons), placed after
+	 * .data: code reaches them through the GOT (they are extern symbols
+	 * of the generated files), so their distance from the code does not
+	 * matter, while the statics in .data/.bss, reached with adr, stay
+	 * within its +-1 MiB. Padded to 16 KiB like .data.
+	 */
+	.assets : ALIGN(16) {
+		KEEP(*(.assets .assets.*))
+		. = ALIGN(16384);
+	}
+
+	/*
 	 * Optional size test payload (CRAB_TEST_PAYLOAD_MB). After everything
 	 * else so code and data stay within the +-1 MiB reach of
 	 * -mcmodel=tiny. Padded to 16 KiB, so the image stays 16 KiB aligned.

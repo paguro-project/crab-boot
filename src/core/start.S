@@ -21,6 +21,24 @@
 #define rAarch64Relative	1027
 #define excFrameSize		(36 * 8)
 
+/*
+ * reg = run-time address of sym, for symbols beyond the +/-1 MiB reach of
+ * adr (the end of .bss and the stack: the console history and the logo
+ * push them past it). The 64-bit distance from an inline literal is a
+ * PC-relative link-time constant (R_AARCH64_PREL64, no dynamic
+ * relocation), so this works at any load address; adrp would assume a
+ * 4 KiB aligned one. Clobbers tmp.
+ */
+.macro farAddr reg, tmp, sym
+	adr	\tmp, 98f
+	ldr	\reg, [\tmp]
+	add	\reg, \reg, \tmp
+	b	99f
+	.balign	8
+98:	.quad	\sym - 98b
+99:
+.endm
+
 	.section .text.entry, "ax"
 	.globl	_start
 _start:
@@ -51,14 +69,14 @@ _start:
 	bl	fbMark
 
 	/* Clear .bss (it is zero in the file, but be safe on re-entry). */
-	adr	x1, __bss_start
-	adr	x2, __bss_end
+	farAddr	x1, x3, __bss_start
+	farAddr	x2, x3, __bss_end
 3:	cmp	x1, x2
 	b.hs	4f
 	str	xzr, [x1], #8
 	b	3b
 4:
-	adr	x1, __stack_top
+	farAddr	x1, x3, __stack_top
 	mov	sp, x1
 
 	/* Install exception vectors for the current EL. */

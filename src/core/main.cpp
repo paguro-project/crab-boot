@@ -15,6 +15,7 @@
 #include "hid.h"
 #include "input.h"
 #include "keymap.h"
+#include "menu.h"
 #include "printf.h"
 #include "spiHid.h"
 #include "trackpad.h"
@@ -22,6 +23,8 @@
 #include "sysreg.h"
 #include "ui.h"
 #include "usbhost.h"
+#include "usbStorage.h"
+#include "gpt.h"
 #include "wdt.h"
 #include "xhci.h"
 
@@ -31,7 +34,7 @@
  * between uncommitted iterations, the tag does. Lets a photo of the panel
  * identify the running image (b17 = i2c + CD3217 USB-C controller woken
  * to S0 before the USB bring-up). */
-static constexpr const char *crabBuildTag = "b23";
+static constexpr const char *crabBuildTag = "b33";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -49,7 +52,7 @@ extern const u32 logoBg;
 
 static u64 gLoadBase;
 
-/* USB HID boot keyboard found by usbVerboseSession, pumped by pollInput. */
+/* USB HID boot keyboard found by usbBringUp, pumped by pumpInput. */
 struct kbdState {
 	u8 slot = 0; /* 0 while no keyboard is configured */
 	s32 ep = -1; /* Xhci interrupt endpoint handle */
@@ -65,7 +68,73 @@ struct mouseState {
 	alignas(64) u8 report[8] = {};
 };
 static mouseState gMouse;
+static u8 gMouseSlot; /* slot of the mouse, for usbRelease */
 static Xhci *gUsb;
+/*
+ * What the USB bring-up saw, so the menu can say why no drive is listed
+ * without the verbose log: the stage that failed, ports with a
+ * connection, devices addressed, and the mass storage outcome.
+ */
+static struct {
+	const char *failed;   /* bring-up stage that failed, or null */
+	u32 ports, connected, devices;
+	u8 lastClass;         /* first interface class of the last device */
+	bool mscSeen;
+	const char *mscError; /* why the drive was not usable */
+	char enumError[64];   /* first enumeration failure */
+} gUsbDiag;
+
+/*
+ * Short USB topology for the menu when no drive is found: each device as
+ * "<path> <class> <vid>:<pid> <speed>", each hub with its connected
+ * ports, and ports that connected but failed. Path is the root port, then
+ * one hub port per tier ("1.3").
+ */
+static char gUsbTree[192];
+
+[[gnu::format(printf, 1, 2)]] static void treeAdd(const char *fmt, ...)
+{
+	sizeT n = strlen(gUsbTree);
+	if (n + 4 >= sizeof(gUsbTree))
+		return;
+	if (n) {
+		memcpy(gUsbTree + n, "  ", 3);
+		n += 2;
+	}
+	vaList ap;
+	__builtin_va_start(ap, fmt);
+	vsnprintf(gUsbTree + n, sizeof(gUsbTree) - n, fmt, ap);
+	__builtin_va_end(ap);
+}
+
+static const char *usbPath(const struct usbAttach &at)
+{
+	static char buf[24];
+	u32 n = (u32)snprintf(buf, sizeof(buf), "%u", at.rootPort);
+	for (u32 r = at.route; r && n + 3 < sizeof(buf); r >>= 4)
+		n += (u32)snprintf(buf + n, sizeof(buf) - n, ".%u", r & 0xf);
+	return buf;
+}
+
+/* Keeps the first enumeration failure for the menu. */
+static void enumFailed(const struct usbAttach &at, const char *what)
+{
+	treeAdd("%s failed", usbPath(at));
+	if (gUsbDiag.enumError[0])
+		return;
+	if (at.route)
+		snprintf(gUsbDiag.enumError, sizeof(gUsbDiag.enumError),
+			 "port %u route 0x%x: %s", at.rootPort, at.route, what);
+	else
+		snprintf(gUsbDiag.enumError, sizeof(gUsbDiag.enumError),
+			 "port %u: %s", at.rootPort, what);
+}
+
+/* The external drive (USB mass storage), read-only, and its partition
+ * table. */
+static UsbStorage gDrive;
+static struct gptTable gGpt;
+static GptStatus gGptStatus = GptStatus::noGpt;
 
 static bool hidVerboseReport(u8 dev, const u8 *data, u32 len, void *ctx);
 
@@ -117,37 +186,10 @@ constexpr u64 scrollRepeatMs = 30;
 constexpr s32 trackpadUnitsPerLine = 150;
 static bool gTrackpad; /* multitouch mode acknowledged */
 
-/*
- * One-finger pointer speed: trackpad units per pixel, halved for fast
- * strokes (a simple two-step acceleration) so slow moves stay precise
- * and a flick still crosses the panel. The first touch on hardware read
- * 1705,2596, so the pad spans several thousand units each way.
- */
-constexpr s32 trackpadUnitsPerPx = 4;
-constexpr s32 trackpadFastUnits = 60; /* per frame */
-
 /* USB boot mouse: pixels per count (counts are about 1/400 inch). */
 constexpr s32 mousePxPerCount = 2;
 /* Console lines per wheel notch. */
 constexpr s32 wheelLines = 3;
-
-/* Pointer motion from the trackpad, with the sub-pixel remainder kept. */
-static void trackpadPointer(const struct inputEvent &e)
-{
-	static s32 remX, remY;
-	if (e.type != InputType::motion || e.code != 1) {
-		remX = remY = 0;
-		return;
-	}
-	s32 mag = (e.dx < 0 ? -e.dx : e.dx) + (e.dy < 0 ? -e.dy : e.dy);
-	s32 gain = mag > trackpadFastUnits ? 2 : 1;
-	remX += e.dx * gain;
-	remY += e.dy * gain;
-	s32 px = remX / trackpadUnitsPerPx, py = remY / trackpadUnitsPerPx;
-	remX -= px * trackpadUnitsPerPx;
-	remY -= py * trackpadUnitsPerPx;
-	consolePointerMove(px, py);
-}
 
 /* Shows a click with the console cell under the pointer. */
 static void echoClick(u8 button)
@@ -167,8 +209,9 @@ static void echoClick(u8 button)
 /*
  * USB boot mouse report (HID 1.11 B.2): buttons, then signed x and y
  * (+y down); byte 3 is the wheel when present (+ away from the user,
- * linux drivers/hid/usbhid/usbmouse.c REL_WHEEL), which scrolls toward
- * older lines like a wheel does everywhere.
+ * linux drivers/hid/usbhid/usbmouse.c REL_WHEEL). Turned into input
+ * events, so the console and the boot menu read the mouse and the
+ * trackpad the same way.
  */
 static void mouseReport(void)
 {
@@ -183,14 +226,29 @@ static void mouseReport(void)
 		       gMouse.len, r[0], r[1], r[2], r[3], r[4], r[5],
 		       r[6], r[7]);
 	}
-	consolePointerMove((s8)r[1] * mousePxPerCount,
-			   (s8)r[2] * mousePxPerCount);
-	if (gMouse.len >= 4 && r[3])
-		consoleScrollBy(-(s32)(s8)r[3] * wheelLines);
+	struct inputEvent e = {};
+	if (r[1] || r[2]) {
+		e.type = InputType::pointer;
+		e.dx = (s16)((s8)r[1] * mousePxPerCount);
+		e.dy = (s16)((s8)r[2] * mousePxPerCount);
+		InputQueue::push(e);
+	}
+	if (gMouse.len >= 4 && r[3]) {
+		e = {};
+		e.type = InputType::wheel;
+		e.dy = (s8)r[3];
+		InputQueue::push(e);
+	}
 	u8 changed = (u8)(r[0] ^ gMouse.buttons);
-	for (u8 b = 0; b < 3; b++)
-		if ((changed >> b) & 1 && (r[0] >> b) & 1)
-			echoClick((u8)(b + 1));
+	for (u8 b = 0; b < 3; b++) {
+		if (!((changed >> b) & 1))
+			continue;
+		e = {};
+		e.type = InputType::button;
+		e.code = (u8)(b + 1);
+		e.state = (u8)((r[0] >> b) & 1);
+		InputQueue::push(e);
+	}
 	gMouse.buttons = r[0];
 	/* A shorter report must not replay the stale tail. */
 	memset(gMouse.report, 0, sizeof(gMouse.report));
@@ -218,7 +276,11 @@ static void trackpadScroll(const struct inputEvent &e)
 	}
 }
 
-static void pollInput(void)
+/*
+ * One non-blocking pass over every input device: USB keyboard and mouse
+ * reports and the internal keyboard/trackpad all land in the input ring.
+ */
+static void pumpInput(void)
 {
 	if (gKbd.slot && gUsb &&
 	    gUsb->pollInterruptIn(gKbd.ep, gKbd.report, sizeof(gKbd.report)))
@@ -234,6 +296,16 @@ static void pollInput(void)
 		spiHidPoll(0, hidReportDefault, nullptr, 16);
 	else if (hidUp())
 		hidPump(0, hidVerboseReport, nullptr, 16);
+}
+
+static void openMenu(const struct bootArgs *ba);
+static const struct bootArgs *gBootArgs;
+
+/* Verbose console: the input ring drives scrolling, the pointer and the
+ * keys: echo line; Tab leaves the dump for the boot menu. */
+static void pollInput(void)
+{
+	pumpInput();
 
 	/*
 	 * Typematic scrolling: a press scrolls one line at once; holding
@@ -246,9 +318,18 @@ static void pollInput(void)
 	static u64 nextRepeat; /* timerMs of the next repeated line */
 	struct inputEvent e;
 	while (InputQueue::pop(e)) {
+		s32 dx, dy;
+		if (inputPointerDelta(e, &dx, &dy))
+			consolePointerMove(dx, dy);
 		if (e.type == InputType::motion || e.type == InputType::finger) {
 			trackpadScroll(e);
-			trackpadPointer(e);
+			continue;
+		}
+		if (e.type == InputType::pointer)
+			continue;
+		if (e.type == InputType::wheel) {
+			/* Away from the user scrolls toward older lines. */
+			consoleScrollBy(-(s32)e.dy * wheelLines);
 			continue;
 		}
 		if (e.type == InputType::button) {
@@ -258,6 +339,8 @@ static void pollInput(void)
 		}
 		if (e.type != InputType::key)
 			continue;
+		if (e.code == keymapTab && e.state)
+			openMenu(gBootArgs);
 		s32 dir = e.code == keymapUp ? -1 : e.code == keymapDown ? 1 : 0;
 		if (!dir) {
 			if (e.state)
@@ -646,7 +729,7 @@ static bool hidVerboseReport(u8 dev, const u8 *data, u32 len, void *ctx)
  * bring up the SPI HID transport and show what arrives, with a bounded
  * pump so a dead SIO cannot hang the boot.
  */
-static void inputVerboseSession(const struct bootArgs *ba)
+static void inputBringUp(const struct bootArgs *ba)
 {
 	struct adt adt;
 	u64 pa = baKvaToPa(ba, ba->deviceTree);
@@ -793,9 +876,10 @@ constexpr u16 hubPortConnection = 1u << 0;  /* wPortStatus */
 constexpr u16 hubPortEnable = 1u << 1;
 constexpr u16 hubPortLowSpeed = 1u << 9;
 constexpr u16 hubPortHighSpeed = 1u << 10;
-constexpr u16 hubChangeReset = 1u << 4;     /* wPortChange */
+constexpr u16 hubChangeConnection = 1u << 0; /* wPortChange */
+constexpr u16 hubChangeReset = 1u << 4;
 /* Hub tiers crab-boot follows below a root port (route string allows 5). */
-constexpr u32 usbMaxHubDepth = 2;
+constexpr u32 usbMaxHubDepth = 4;
 
 static bool hubPortFeature(Xhci &usb, u8 slot, bool set, u8 feat, u8 port)
 {
@@ -815,7 +899,136 @@ static bool hubPortStatus(Xhci &usb, u8 slot, u8 port, u16 *status,
 	return true;
 }
 
-static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth);
+static bool usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth,
+			 u8 *slotOut = nullptr);
+
+/* Prints up to 16 bytes as hex and ASCII. */
+static void printBytes(const char *label, const u8 *p)
+{
+	printf("%s", label);
+	for (u32 i = 0; i < 16; i++)
+		printf(" %02x", p[i]);
+	printf("  |");
+	for (u32 i = 0; i < 16; i++)
+		printf("%c", p[i] >= 0x20 && p[i] < 0x7f ? p[i] : '.');
+	printf("|\n");
+}
+
+static bool driveRead(void *ctx, u64 lba, u32 count, u8 *buf)
+{
+	return static_cast<UsbStorage *>(ctx)->read(lba, count, buf);
+}
+
+/* (Re)reads the partition table of the attached drive. */
+static void driveReadGpt(void)
+{
+	const struct usbStorageInfo &i = gDrive.info();
+	gGptStatus = gptRead(driveRead, &gDrive, i.blockSize, i.blocks, gGpt);
+}
+
+/*
+ * R2 first light: identify the drive and read its first and last
+ * blocks. The data is only shown; nothing is written to the drive.
+ */
+static void driveAttach(Xhci &usb, u8 slot, u8 iface, s32 in, s32 out)
+{
+	gUsbDiag.mscSeen = true;
+	if (!gDrive.attach(usb, slot, iface, in, out)) {
+		printf("usb: slot %u: mass storage not usable\n", slot);
+		gUsbDiag.mscError = gDrive.lastError();
+		return;
+	}
+	const struct usbStorageInfo &i = gDrive.info();
+	u64 mib = i.blocks * i.blockSize >> 20;
+	printf("usb: slot %u: drive \"%s %s\" rev %s, %llu blocks of %u "
+	       "bytes (%llu MiB)\n",
+	       slot, i.vendor, i.product, i.revision, i.blocks, i.blockSize,
+	       mib);
+	alignas(64) static u8 block[4096];
+	if (gDrive.read(0, 1, block))
+		printBytes("usb: lba 0:   ", block);
+	if (gDrive.read(1, 1, block))
+		printBytes("usb: lba 1:   ", block);
+	if (gDrive.read(i.blocks - 1, 1, block))
+		printBytes("usb: last lba:", block);
+
+	driveReadGpt();
+	printf("gpt: %s%s\n", gptStatusName(gGptStatus),
+	       gGpt.backup ? " (primary damaged, using the backup)" : "");
+	for (u32 k = 0; k < gGpt.count; k++) {
+		const struct gptPart &p = gGpt.parts[k];
+		u64 mib = (p.lastLba - p.firstLba + 1) * i.blockSize >> 20;
+		printf("gpt: %2u  %-20s %10llu..%-10llu %7llu MiB  \"%s\"\n",
+		       p.index, gptTypeName(p.type), p.firstLba, p.lastLba,
+		       mib, p.name);
+	}
+}
+
+/* Known hubs, so R in the menu can look at their empty ports again. */
+constexpr u32 maxHubs = 4;
+static struct knownHub {
+	u8 slot, depth, ports; /* slot 0: free entry */
+	u8 child[16];          /* slot of the device on each port, 0 if none */
+	struct usbAttach at;
+} gHubs[maxHubs];
+
+/*
+ * Reset hub port `p` and enumerate what is on it: up to two tries, each
+ * a port reset (USB 2.0 11.24.2.7.1.5), 20 ms of reset recovery and the
+ * enumeration. Returns true once the device was identified.
+ */
+static bool hubPortAttach(Xhci &usb, u8 slot, const struct usbAttach &at,
+			  u32 depth, u8 p, u8 *childSlot)
+{
+	bool hubHigh = usb.slotSpeed(slot) == speedHigh;
+	u16 st = 0, ch = 0;
+	if (!hubPortStatus(usb, slot, p, &st, &ch)) {
+		printf("usb: hub slot %u port %u: status failed\n",
+		       slot, p);
+		return false;
+	}
+	if (!(st & hubPortConnection)) {
+		/* wPortStatus bit 8 = port power (USB 2.0 11.24.2.7). */
+		printf("usb: hub slot %u port %u: empty (status 0x%04x "
+		       "change 0x%04x)\n",
+		       slot, p, st, ch);
+		return false;
+	}
+
+	for (u32 t = 1; t <= 2; t++) {
+		hubPortFeature(usb, slot, true, hubFeatPortReset, p);
+		u64 end = timerMs() + 500;
+		while (hubPortStatus(usb, slot, p, &st, &ch) &&
+		       !(ch & hubChangeReset) && timerMs() < end)
+			;
+		hubPortFeature(usb, slot, false, hubFeatCPortReset, p);
+		hubPortFeature(usb, slot, false, hubFeatCPortConnection, p);
+		if (!(st & hubPortEnable)) {
+			printf("usb: hub slot %u port %u: reset failed "
+			       "(status 0x%04x)\n", slot, p, st);
+			continue;
+		}
+		usbDelayMs(20); /* reset recovery, USB 2.0 7.1.7.5 */
+
+		u32 speed = (st & hubPortLowSpeed)    ? speedLow
+			    : (st & hubPortHighSpeed) ? speedHigh
+						      : speedFull;
+		printf("usb: hub slot %u port %u: %s device\n", slot, p,
+		       portSpeedName(speed));
+
+		struct usbAttach child = at;
+		child.speed = speed;
+		child.route = at.route | ((u32)p << (4 * depth));
+		if (hubHigh && speed != speedHigh) {
+			child.ttSlot = slot;
+			child.ttPort = p;
+		}
+		/* A second reset and try if the first one failed. */
+		if (usbEnumerate(usb, child, depth + 1, childSlot))
+			return true;
+	}
+	return false;
+}
 
 /*
  * Hub (USB 2.0 chapter 11): read the hub descriptor, tell the xHC the
@@ -851,74 +1064,155 @@ static void usbHub(Xhci &usb, u8 slot, const struct usbAttach &at,
 		hubPortFeature(usb, slot, true, hubFeatPortPower, p);
 	usbDelayMs(pwrGoodMs);
 
-	/* A device behind a bus-powered hub needs its own power-up before
-	 * it pulls D+/D- up: poll up to 2 s for any connect, then the
-	 * 100 ms connect debounce (USB 2.0 7.1.7.3). */
-	u64 until = timerMs() + 2000;
-	bool any = false;
-	while (!any && timerMs() < until) {
-		for (u8 p = 1; p <= ports && !any; p++) {
+	/*
+	 * Devices connect at their own pace after port power: a receiver at
+	 * once, a USB 3 drive only after its bridge has started and its
+	 * SuperSpeed attempt failed (only the hub's USB 2 side runs here),
+	 * which can take seconds. Wait at least 3 s, then until no new port
+	 * has connected for 1.5 s, at most 8 s; then the 100 ms connect
+	 * debounce (USB 2.0 7.1.7.3). R in the menu looks again later.
+	 */
+	u32 seen = 0;
+	u32 seenMs[16] = {};
+	u64 t0 = timerMs();
+	u64 hardEnd = t0 + 8000, quietEnd = t0 + 3000;
+	while (timerMs() < hardEnd && timerMs() < quietEnd) {
+		for (u8 p = 1; p <= ports; p++) {
 			u16 st = 0, ch = 0;
-			any = hubPortStatus(usb, slot, p, &st, &ch) &&
-			      (st & hubPortConnection);
+			if (!(seen & (1u << p)) &&
+			    hubPortStatus(usb, slot, p, &st, &ch) &&
+			    (st & hubPortConnection)) {
+				seen |= 1u << p;
+				seenMs[p] = (u32)(timerMs() - t0);
+				u64 q = timerMs() + 1500;
+				if (q > quietEnd)
+					quietEnd = q;
+			}
 		}
-		if (!any)
-			usbDelayMs(20);
+		usbDelayMs(20);
 	}
 	usbDelayMs(100);
+	{
+		char conn[64];
+		u32 n = 0;
+		conn[0] = 0;
+		for (u8 p = 1; p <= ports && n + 10 < sizeof(conn); p++)
+			if (seen & (1u << p))
+				n += (u32)snprintf(conn + n, sizeof(conn) - n,
+						   "%s%u@%ums", n ? "," : "", p,
+						   seenMs[p]);
+		treeAdd("[%u ports, on: %s]", ports, n ? conn : "none");
+	}
 
-	bool hubHigh = usb.slotSpeed(slot) == speedHigh;
+	struct knownHub *k = nullptr;
+	for (u32 h = 0; h < maxHubs && !k; h++)
+		if (!gHubs[h].slot)
+			k = &gHubs[h];
+	if (k) {
+		*k = {};
+		k->slot = slot;
+		k->depth = (u8)depth;
+		k->ports = ports;
+		k->at = at;
+	}
 	for (u8 p = 1; p <= ports; p++) {
-		u16 st = 0, ch = 0;
-		if (!hubPortStatus(usb, slot, p, &st, &ch)) {
-			printf("usb: hub slot %u port %u: status failed\n",
-			       slot, p);
-			continue;
-		}
-		if (!(st & hubPortConnection)) {
-			/* wPortStatus bit 8 = port power (USB 2.0 11.24.2.7). */
-			printf("usb: hub slot %u port %u: empty (status 0x%04x "
-			       "change 0x%04x)\n",
-			       slot, p, st, ch);
-			continue;
-		}
-
-		hubPortFeature(usb, slot, true, hubFeatPortReset, p);
-		u64 end = timerMs() + 500;
-		while (hubPortStatus(usb, slot, p, &st, &ch) &&
-		       !(ch & hubChangeReset) && timerMs() < end)
-			;
-		hubPortFeature(usb, slot, false, hubFeatCPortReset, p);
-		hubPortFeature(usb, slot, false, hubFeatCPortConnection, p);
-		if (!(st & hubPortEnable)) {
-			printf("usb: hub slot %u port %u: reset failed "
-			       "(status 0x%04x)\n", slot, p, st);
-			continue;
-		}
-		usbDelayMs(10); /* reset recovery, USB 2.0 7.1.7.5 */
-
-		u32 speed = (st & hubPortLowSpeed)    ? speedLow
-			    : (st & hubPortHighSpeed) ? speedHigh
-						      : speedFull;
-		printf("usb: hub slot %u port %u: %s device\n", slot, p,
-		       portSpeedName(speed));
-
-		struct usbAttach child = at;
-		child.speed = speed;
-		child.route = at.route | ((u32)p << (4 * depth));
-		if (hubHigh && speed != speedHigh) {
-			child.ttSlot = slot;
-			child.ttPort = p;
-		}
-		usbEnumerate(usb, child, depth + 1);
+		u8 cs = 0;
+		if (hubPortAttach(usb, slot, at, depth, p, &cs) && k)
+			k->child[p] = cs;
 	}
 }
 
 /*
- * Address one device, read its descriptors, and either configure a HID
- * boot keyboard or, for a hub, enumerate what hangs below it.
+ * Forgets an unplugged device: the drive, keyboard or mouse it was, and
+ * for a hub everything below it; then releases its slot and endpoints.
  */
-static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
+static void usbRelease(Xhci &usb, u8 slot)
+{
+	if (!slot)
+		return;
+	for (u32 h = 0; h < maxHubs; h++) {
+		if (gHubs[h].slot != slot)
+			continue;
+		gHubs[h].slot = 0;
+		for (u8 p = 1; p <= gHubs[h].ports; p++)
+			usbRelease(usb, gHubs[h].child[p]);
+	}
+	if (gDrive.slot() == slot) {
+		gDrive.detach();
+		gGptStatus = GptStatus::noGpt;
+		gGpt = {};
+		gUsbDiag.mscSeen = false;
+		gUsbDiag.mscError = nullptr;
+	}
+	if (gKbd.slot == slot) {
+		gKbd.slot = 0;
+		gKbd.ep = -1;
+	}
+	if (gMouseSlot == slot) {
+		gMouseSlot = 0;
+		gMouse.ep = -1;
+	}
+	usb.disableSlot(slot);
+}
+
+/*
+ * R in the menu: no hot-plug events are handled, but each port of a
+ * known hub is looked at again. A device that left (no connection, or a
+ * connect change: unplugged and plugged back) is forgotten; whatever is
+ * connected on a free port is enumerated. Returns true if anything
+ * changed.
+ */
+static bool usbRescanHubs(void)
+{
+	if (!gUsb)
+		return false;
+	Xhci &usb = *gUsb;
+	bool changed = false;
+	for (u32 h = 0; h < maxHubs; h++) {
+		struct knownHub &k = gHubs[h];
+		for (u8 p = 1; k.slot && p <= k.ports; p++) {
+			u16 st = 0, ch = 0;
+			if (!hubPortStatus(usb, k.slot, p, &st, &ch))
+				continue;
+			bool here = st & hubPortConnection;
+			bool replug = ch & hubChangeConnection;
+			if (replug)
+				hubPortFeature(usb, k.slot, false,
+					       hubFeatCPortConnection, p);
+			if (k.child[p] && (!here || replug)) {
+				if (!changed)
+					gUsbTree[0] = 0;
+				changed = true;
+				struct usbAttach gone = k.at;
+				gone.route |= (u32)p << (4 * k.depth);
+				treeAdd("R: %s removed", usbPath(gone));
+				u8 cs = k.child[p];
+				k.child[p] = 0;
+				usbRelease(usb, cs);
+			}
+			if (k.child[p] || !here)
+				continue;
+			if (!changed)
+				gUsbTree[0] = 0;
+			changed = true;
+			usbDelayMs(100); /* connect debounce */
+			u8 cs = 0;
+			if (hubPortAttach(usb, k.slot, k.at, k.depth, p, &cs))
+				k.child[p] = cs;
+		}
+	}
+	return changed;
+}
+
+/*
+ * Address one device, read its descriptors, and either configure a HID
+ * boot keyboard or, for a hub, enumerate what hangs below it. Returns
+ * false when the device could not be addressed or its descriptors not
+ * read (the slot is released, so the caller may reset and retry); true
+ * once it was identified, whatever happens next.
+ */
+static bool usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth,
+			 u8 *slotOut)
 {
 	alignas(8) static u8 cfgDesc[256];
 	alignas(8) static u8 devDesc[18];
@@ -927,8 +1221,11 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 	if (!slot) {
 		printf("usb: port %u route 0x%x: no slot for the device\n",
 		       at.rootPort, at.route);
-		return;
+		enumFailed(at, "SET_ADDRESS failed");
+		return false;
 	}
+	if (slotOut)
+		*slotOut = slot;
 
 	/* Low/full speed: EP0 starts at 8 bytes; read bMaxPacketSize0
 	 * first and widen it (USB 2.0 9.6.1, 5.5.3). */
@@ -945,7 +1242,9 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 	const u8 getDev[8] = { 0x80, 6, 0x00, 0x01, 0, 0, 18, 0 };
 	if (!usb.controlTransfer(slot, getDev, devDesc, 18, true)) {
 		printf("usb: slot %u: GET_DESCRIPTOR(device) failed\n", slot);
-		return;
+		enumFailed(at, "device descriptor read failed");
+		usb.disableSlot(slot);
+		return false;
 	}
 	printf("usb: slot %u: vid 0x%02x%02x pid 0x%02x%02x class 0x%02x\n",
 	       slot, devDesc[9], devDesc[8], devDesc[11], devDesc[10],
@@ -956,7 +1255,9 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 	const u8 getCfgHead[8] = { 0x80, 6, 0x00, 0x02, 0, 0, 9, 0 };
 	if (!usb.controlTransfer(slot, getCfgHead, cfgDesc, 9, true)) {
 		printf("usb: slot %u: GET_DESCRIPTOR(config) failed\n", slot);
-		return;
+		enumFailed(at, "config descriptor read failed");
+		usb.disableSlot(slot);
+		return false;
 	}
 	u32 total = cfgDesc[2] | (cfgDesc[3] << 8);
 	if (total > sizeof(cfgDesc))
@@ -969,10 +1270,38 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 	if (total > 9 &&
 	    !usb.controlTransfer(slot, getCfg, cfgDesc, total, true)) {
 		printf("usb: slot %u: config read failed\n", slot);
-		return;
+		enumFailed(at, "config read failed");
+		usb.disableSlot(slot);
+		return false;
 	}
 	printf("usb: slot %u: config %u bytes, %u interfaces\n", slot, total,
 	       cfgDesc[4]);
+	gUsbDiag.devices++;
+	/* Interface class of the first interface descriptor. */
+	u8 cls = devDesc[4];
+	for (u32 d = 0; d + 9 <= total && cfgDesc[d] >= 2; d += cfgDesc[d])
+		if (cfgDesc[d + 1] == 4) {
+			gUsbDiag.lastClass = cfgDesc[d + 5];
+			if (!cls)
+				cls = cfgDesc[d + 5];
+			break;
+		}
+	{
+		static const char speedTag[] = "?FLHS";
+		u32 sp = usb.slotSpeed(slot);
+		const char *name = cls == 0x09	 ? "hub"
+				   : cls == 0x03 ? "hid"
+				   : cls == 0x08 ? "storage"
+						 : nullptr;
+		char other[8];
+		if (!name) {
+			snprintf(other, sizeof(other), "0x%02x", cls);
+			name = other;
+		}
+		treeAdd("%s %s %02x%02x:%02x%02x %c", usbPath(at), name,
+			devDesc[9], devDesc[8], devDesc[11], devDesc[10],
+			sp < sizeof(speedTag) - 1 ? speedTag[sp] : '?');
+	}
 	printHex(cfgDesc, total);
 
 	/* Hub: device class 9 (USB 2.0 11.23.1). Configure, then walk it. */
@@ -981,14 +1310,14 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 		if (!usb.controlTransfer(slot, setConfig, nullptr, 0, false)) {
 			printf("usb: slot %u: SET_CONFIGURATION failed\n",
 			       slot);
-			return;
+			return true;
 		}
 		if (depth >= usbMaxHubDepth) {
 			printf("usb: slot %u: hub too deep, skipped\n", slot);
-			return;
+			return true;
 		}
 		usbHub(usb, slot, at, depth);
-		return;
+		return true;
 	}
 
 	/*
@@ -1005,10 +1334,51 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 	};
 	struct bootIface found[3]; /* indexed by the boot protocol */
 	u8 curProto = 0;
+	/*
+	 * Mass storage, Bulk-Only Transport with SCSI (interface 08/06/50).
+	 * Only alternate setting 0: UAS drives offer BOT there and UAS on
+	 * setting 1 (linux drivers/usb/storage/uas-detect.h), and setting 0
+	 * is what SET_CONFIGURATION selects.
+	 */
+	struct bulkDesc {
+		u8 addr = 0;
+		u16 mps = 0;
+		u8 burst = 0;
+	};
+	struct {
+		u8 iface = 0xff;
+		bool cur = false; /* the endpoints that follow are its own */
+		struct bulkDesc in, out;
+		struct bulkDesc *last = nullptr; /* for the SS companion */
+	} msc;
 	for (u32 d = 0; d + 2 <= total;) {
 		u32 len = cfgDesc[d];
 		if (len < 2 || d + len > total)
 			break;
+		if (cfgDesc[d + 1] == 4 && len >= 9) {
+			msc.cur = msc.iface == 0xff && cfgDesc[d + 3] == 0 &&
+				  cfgDesc[d + 5] == mscClass &&
+				  cfgDesc[d + 6] == mscSubclassScsi &&
+				  cfgDesc[d + 7] == mscProtocolBot;
+			if (msc.cur)
+				msc.iface = cfgDesc[d + 2];
+			msc.last = nullptr;
+		}
+		if (cfgDesc[d + 1] == 5 && len >= 7 && msc.cur &&
+		    (cfgDesc[d + 3] & 3) == 2) {
+			u8 addr = cfgDesc[d + 2];
+			struct bulkDesc &b = (addr & 0x80) ? msc.in : msc.out;
+			if (!b.addr) {
+				b.addr = addr;
+				b.mps = (u16)(cfgDesc[d + 4] |
+					      (cfgDesc[d + 5] << 8)) & 0x7ff;
+				msc.last = &b;
+			}
+		} else if (cfgDesc[d + 1] == 0x30 && len >= 6 && msc.last) {
+			/* SuperSpeed endpoint companion (USB 3.2 9.6.7). */
+			msc.last->burst = cfgDesc[d + 2];
+			msc.last = nullptr;
+		}
 		if (cfgDesc[d + 1] == 4 && len >= 9) {
 			bool boot = cfgDesc[d + 5] == 0x03 &&
 				    cfgDesc[d + 6] == 0x01;
@@ -1041,10 +1411,17 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 		? usb.configureInterruptIn(slot, k.ep, k.mps, k.interval) : -1;
 	s32 mouseEp = m.ep && gMouse.ep < 0
 		? usb.configureInterruptIn(slot, m.ep, m.mps, m.interval) : -1;
+	s32 mscIn = -1, mscOut = -1;
+	if (msc.in.addr && msc.out.addr && !gDrive.ready()) {
+		mscIn = usb.configureBulk(slot, msc.in.addr, msc.in.mps,
+					  msc.in.burst);
+		mscOut = usb.configureBulk(slot, msc.out.addr, msc.out.mps,
+					   msc.out.burst);
+	}
 	const u8 setConfig[8] = { 0x00, 9, cfgDesc[5], 0, 0, 0, 0, 0 };
 	if (!usb.controlTransfer(slot, setConfig, nullptr, 0, false)) {
 		printf("usb: slot %u: SET_CONFIGURATION failed\n", slot);
-		return;
+		return true;
 	}
 
 	/* Boot protocol, so reports have the fixed layouts of HID 1.11
@@ -1067,6 +1444,7 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 	if (mouseEp >= 0) {
 		bootProtocol(m.iface);
 		gMouse.ep = mouseEp;
+		gMouseSlot = slot;
 		/* Buttons, x, y (B.2) plus the wheel byte many mice keep in
 		 * boot mode (linux drivers/hid/usbhid/usbmouse.c reads
 		 * data[3]); never more than the endpoint's packet. */
@@ -1075,9 +1453,12 @@ static void usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth)
 		printf("usb: slot %u: HID boot mouse, ep %u IN, mps %u, "
 		       "interval %u\n", slot, m.ep, m.mps, m.interval);
 	}
+	if (mscIn >= 0 && mscOut >= 0)
+		driveAttach(usb, slot, msc.iface, mscIn, mscOut);
+	return true;
 }
 
-static void usbVerboseSession(const struct bootArgs *ba)
+static void usbBringUp(const struct bootArgs *ba)
 {
 	struct adt adt;
 	u64 pa = baKvaToPa(ba, ba->deviceTree);
@@ -1093,6 +1474,7 @@ static void usbVerboseSession(const struct bootArgs *ba)
 		regs = adtRegPa(&adt, xhciNode, adtParent(&adt, xhciNode), 0);
 		if (!regs) {
 			printf("usb: xhci node has no reg\n");
+			gUsbDiag.failed = "xHCI node has no registers";
 			return;
 		}
 	} else if (adtFindByCompat(&adt, "usb-drd")) {
@@ -1105,32 +1487,47 @@ static void usbVerboseSession(const struct bootArgs *ba)
 		if (r != UsbHost::ok) {
 			printf("usb: dwc3 bring-up failed: %s\n",
 			       usbHostName(r));
+			gUsbDiag.failed = usbHostName(r);
 			return;
 		}
 		printf("usb: dwc3 in host mode, xHCI window 0x%llx\n", regs);
 	} else {
 		printf("usb: no xHCI node in the ADT\n");
+		gUsbDiag.failed = "no USB controller in the device tree";
 		return;
 	}
 
 	static Xhci usb;
 	if (!usb.init(regs)) {
 		printf("usb: init failed\n");
+		gUsbDiag.failed = "xHCI init failed";
 		return;
 	}
 	gUsb = &usb;
 	printf("usb: xHCI @ 0x%llx, %u ports, %u slots\n", regs, usb.maxPorts(),
 	       usb.slotCount());
 
-	for (u32 p = 1; p <= usb.maxPorts(); p++) {
+	/*
+	 * Power every port, then wait for connections on all of them at
+	 * once: a bus-powered hub needs VBUS, its own power-up and the
+	 * 100 ms connect debounce; a USB 3 drive first tries SuperSpeed and
+	 * only connects on the USB 2 port once that fails. Wait until no
+	 * new port has connected for 1 s, at most 3 s.
+	 */
+	gUsbDiag.ports = usb.maxPorts();
+	for (u32 p = 1; p <= usb.maxPorts(); p++)
 		usb.setPortPower(p);
-		/* Up to 1 s for a connect: a bus-powered hub needs VBUS, its
-		 * own power-up and the 100 ms connect debounce first. */
-		u32 sc = 0;
-		u64 end = timerMs() + 1000;
-		do {
-			sc = usb.portStatus(p);
-		} while (!(sc & portCcs) && timerMs() < end);
+	u32 seen = 0;
+	u64 hardEnd = timerMs() + 3000, quietEnd = hardEnd;
+	while (timerMs() < hardEnd && timerMs() < quietEnd)
+		for (u32 p = 1; p <= usb.maxPorts(); p++)
+			if (!(seen & (1u << p)) && (usb.portStatus(p) & portCcs)) {
+				seen |= 1u << p;
+				quietEnd = timerMs() + 1000;
+			}
+
+	for (u32 p = 1; p <= usb.maxPorts(); p++) {
+		u32 sc = usb.portStatus(p);
 		if (!(sc & portCcs)) {
 			/* PORTSC fields (xHCI 5.4.8): PP bit 9, PLS bits 8:5 (5 =
 			 * RxDetect, 4 = Disabled), CCS bit 0. Without a connect,
@@ -1141,18 +1538,32 @@ static void usbVerboseSession(const struct bootArgs *ba)
 			       p, sc, (sc >> 9) & 1, (sc >> 5) & 0xf);
 			continue;
 		}
-		/* USB 2.0 speed is only known after the reset: high-speed
-		 * devices chirp during it (USB 2.0 7.1.7.5). */
-		if (!usb.resetPort(p)) {
-			printf("usb: port %u: reset failed\n", p);
-			continue;
-		}
-		sc = usb.portStatus(p);
-		printf("usb: port %u up, %s\n", p,
-		       portSpeedName((sc & portSpeedMask) >> portSpeedShift));
+		gUsbDiag.connected++;
+		/*
+		 * USB 2.0 speed is only known after the reset: high-speed
+		 * devices chirp during it (USB 2.0 7.1.7.5), and they get
+		 * 10 ms of reset recovery before SET_ADDRESS (TRSTRCY, 20 ms
+		 * here). Up to three attempts, as linux hub.c does for a
+		 * device that fails its first descriptor reads.
+		 */
 		struct usbAttach at;
 		at.rootPort = p;
-		usbEnumerate(usb, at, 0);
+		for (u32 t = 1; t <= 3; t++) {
+			if (!usb.resetPort(p)) {
+				printf("usb: port %u: reset failed\n", p);
+				enumFailed(at, "port reset failed");
+				usbDelayMs(100);
+				continue;
+			}
+			usbDelayMs(20);
+			sc = usb.portStatus(p);
+			printf("usb: port %u up, %s (try %u)\n", p,
+			       portSpeedName((sc & portSpeedMask) >>
+					     portSpeedShift), t);
+			if (usbEnumerate(usb, at, 0))
+				break;
+			usbDelayMs(100);
+		}
 	}
 }
 
@@ -1175,8 +1586,8 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 	dumpAdt(ba);
 	/* USB before input: the SPI HID bring-up can fault on real hardware
 	 * and would otherwise hide the xHCI section. */
-	usbVerboseSession(ba);
-	inputVerboseSession(ba);
+	usbBringUp(ba);
+	inputBringUp(ba);
 #if crabTestPayloadMb > 0
 	struct payloadResult r;
 	printf("\npayload test: %u MiB ... ", crabTestPayloadMb);
@@ -1188,7 +1599,9 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 		printf("FAILED at offset 0x%llx: got 0x%08x, want 0x%08x\n",
 		       r.badOffset, r.got, r.want);
 #endif
-	printf("\nM0 done. %s%shold the power button to shut down.\n",
+	gBootArgs = ba;
+	printf("\nM0 done. %s%sTab: boot menu; hold the power button to "
+	       "shut down.\n",
 	       (gKbd.slot || hidUp() || spiHidUp()) ? "<up>/<down> scroll; " : "",
 	       gTrackpad ? "trackpad: one finger moves the pointer, two "
 			   "scroll; " : "");
@@ -1207,6 +1620,48 @@ static void verboseBoot(const struct bootArgs *ba, u64 loadBase,
 		while (readSysreg(Sysreg::cntpctEl0) < until)
 			;
 	}
+}
+
+/* "crab-menu-demo" in the boot arguments: fake kernels (QEMU tests). */
+static bool gMenuDemo;
+
+/* One line on why no drive is usable, from gUsbDiag. */
+static const char *usbReason(void)
+{
+	static char buf[128];
+	if (gUsbDiag.failed)
+		snprintf(buf, sizeof(buf), "USB: %s.", gUsbDiag.failed);
+	else if (!gUsbDiag.ports)
+		snprintf(buf, sizeof(buf), "USB did not start.");
+	else if (gUsbDiag.enumError[0] && !gUsbDiag.devices)
+		snprintf(buf, sizeof(buf), "USB: %s.", gUsbDiag.enumError);
+	else if (!gUsbDiag.connected)
+		snprintf(buf, sizeof(buf), "USB: nothing connected on the %u "
+			 "ports of this controller.", gUsbDiag.ports);
+	else if (gUsbDiag.mscSeen)
+		snprintf(buf, sizeof(buf), "USB storage found, but %s.",
+			 gUsbDiag.mscError ? gUsbDiag.mscError : "unusable");
+	else
+		snprintf(buf, sizeof(buf), "USB: %u device(s) on %u port(s), "
+			 "none is a drive (last class 0x%02x).",
+			 gUsbDiag.devices, gUsbDiag.connected,
+			 gUsbDiag.lastClass);
+	return buf;
+}
+
+static void menuScan(struct bootScan &out)
+{
+	struct driveView view;
+	const struct driveView *drive = nullptr;
+	usbRescanHubs();
+	if (gDrive.ready()) {
+		driveReadGpt(); /* R: the table may have changed */
+		const struct usbStorageInfo &i = gDrive.info();
+		view = { i.vendor, i.product, i.blocks * i.blockSize,
+			 gGptStatus, &gGpt };
+		drive = &view;
+	}
+	bootScanRun(out, gMenuDemo, drive, usbReason(), gUsbTree);
 }
 
 static void graphicalBoot(const struct bootArgs *ba)
@@ -1244,8 +1699,25 @@ static void graphicalBoot(const struct bootArgs *ba)
 	return;
 #endif
 
-	uiStatus(100, "Ready. Nothing to boot yet (M0)");
-	uiFooter("Hold the power button to shut down. Add -v to boot-args for details.");
+	/* Input for the menu. Both bring-ups print only to the verbose
+	 * console, which is not up here, so they run silently. */
+	uiStatus(85, "Starting USB");
+	usbBringUp(ba);
+	uiStatus(95, "Starting the keyboard and trackpad");
+	inputBringUp(ba);
+	uiStatus(100, "Looking for systems");
+	openMenu(ba);
+}
+
+/* Takes the panel over for the boot menu; never returns. */
+static void openMenu(const struct bootArgs *ba)
+{
+	consoleRelease();
+	gMenuDemo = cmdlineHas(ba, "crab-menu-demo");
+	static char version[64];
+	snprintf(version, sizeof(version), "%s %s", crabVersion, crabBuildTag);
+	static const struct menuHooks hooks = { pumpInput, menuScan };
+	menuRun(version, hooks, gTrackpad || gMouse.ep >= 0);
 }
 
 extern "C" void crabMain(const struct bootArgs *ba, u64 loadBase)

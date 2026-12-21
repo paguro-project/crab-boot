@@ -24,6 +24,12 @@ void consoleWrite(const char *s);
 void consoleFlush(void);
 bool consoleReady(void);
 /*
+ * Hands the panel over to another screen (the boot menu): the console
+ * stops drawing, so later printf output is dropped instead of being
+ * written over that screen.
+ */
+void consoleRelease(void);
+/*
  * less-like navigation: moves the viewport by `lines` rows (negative for
  * up). While the viewport sits at the bottom new output follows and
  * scrolls; moving up detaches it until the bottom is reached again.

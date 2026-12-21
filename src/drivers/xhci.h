@@ -37,6 +37,7 @@ constexpr u32 evPortStatusChange = 34;
 /* Completion codes (xHCI 6.4.5): success is 1, not 0. */
 constexpr u32 ccSuccess = 1;
 constexpr u32 ccShortPacket = 13;
+constexpr u32 ccStall = 6;
 
 /* Transfer Request Block: DW0/DW1 parameter, DW2 status, DW3 control. */
 struct trb {
@@ -82,7 +83,9 @@ struct usbAttach {
 class Xhci {
 public:
 	/* Most slots crab-boot drives: each gets its own EP0 ring. */
-	static constexpr u32 maxDevices = 8;
+	/* USB-C hubs carry internal hubs, card readers, network and
+	 * more: each takes a slot before the drive gets one. */
+	static constexpr u32 maxDevices = 16;
 
 	/* Reads the capabilities, resets the controller and sets up the event
 	 * ring, the device context base address array and the command ring.
@@ -102,6 +105,10 @@ public:
 	u8 addressDevice(u32 port);
 	/* Same, for a device anywhere in the tree (behind hubs). */
 	u8 addressDevice(const struct usbAttach &at);
+	/* Releases a slot (Disable Slot, xHCI 4.6.4) and its interrupt and
+	 * bulk endpoints: after a failed enumeration, or when the device
+	 * was unplugged. */
+	bool disableSlot(u8 slot);
 	/* Speed (PSI value) of an addressed slot. */
 	u32 slotSpeed(u8 slot) const
 	{
@@ -148,6 +155,35 @@ public:
 	 * while armed.
 	 */
 	bool pollInterruptIn(s32 ep, u8 *buf, u32 len);
+
+	/* Bulk endpoints crab-boot drives (USB mass storage: one IN and one
+	 * OUT per drive). */
+	static constexpr u32 maxBulkEps = 4;
+	/* Largest single bulkTransfer. A TRB buffer may not cross a 64 KiB
+	 * boundary (xHCI 6.4.1.1), so one transfer takes up to two TRBs. */
+	static constexpr u32 maxBulkBytes = 64 * 1024;
+	/*
+	 * Adds bulk endpoint `epAddr` (bEndpointAddress: number in bits
+	 * 3:0, bit 7 set for IN) of `slot` with a Configure Endpoint
+	 * command, like configureInterruptIn. `maxBurst` is the SuperSpeed
+	 * companion descriptor's bMaxBurst (0 below SuperSpeed). Returns
+	 * the handle for bulkTransfer, or -1.
+	 */
+	s32 configureBulk(u8 slot, u8 epAddr, u16 mps, u8 maxBurst);
+	/*
+	 * One bulk transfer of `len` bytes (at most maxBulkBytes) to or
+	 * from `buf`, waiting up to `ms`. Returns the completion code
+	 * (ccSuccess, ccShortPacket, ccStall, ..., 0 on timeout) and the
+	 * bytes moved in `*actual`. After a stall or a timeout the
+	 * endpoint is reset on the xHC side (resetBulk); the device side
+	 * needs CLEAR_FEATURE(ENDPOINT_HALT) from the caller.
+	 */
+	u32 bulkTransfer(s32 ep, u8 *buf, u32 len, u32 ms, u32 *actual);
+	/* Gets a halted or stuck bulk endpoint back to Running with an
+	 * empty ring (Reset/Stop Endpoint, Set TR Dequeue Pointer). */
+	bool resetBulk(s32 ep);
+	/* bEndpointAddress of a bulk handle, 0 if invalid. */
+	u8 bulkAddr(s32 ep) const;
 
 private:
 	u32 rd32(u32 off) const;
@@ -208,4 +244,27 @@ private:
 	};
 	struct intEp intEps_[maxIntEps];
 	u32 intCount_ = 0;
+
+	/* Bulk endpoints. A transfer is one TD of up to tdMax TRBs; the
+	 * event names the TRB it completes, so the TD's TRB addresses and
+	 * lengths are kept to compute the bytes moved and to ignore stray
+	 * events of an earlier TD. */
+	static constexpr u32 tdMax = 4;
+	struct bulkEp {
+		struct trbRing ring;
+		u8 slot = 0;
+		u8 dci = 0;
+		u8 addr = 0;
+		u32 nTrb = 0;
+		u64 trbPa[tdMax] = {};
+		u32 trbLen[tdMax] = {};
+		bool done = false;
+		u32 cc = 0;
+		u32 actual = 0;
+	};
+	struct bulkEp bulkEps_[maxBulkEps];
+	u32 bulkCount_ = 0;
+	/* Records a transfer event for a bulk endpoint; false if none
+	 * matches. */
+	bool bulkEvent(u8 slot, u32 dci, u64 trbPa, u32 cc, u32 residue);
 };

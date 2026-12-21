@@ -9,7 +9,7 @@ a PNG so the console output can be inspected.
 This validates relocation, the console, printf, the ADT walker and the
 exception path. It says nothing about the real M1 hardware.
 
-Usage: tests/qemu/run.py [--image build/crab-boot.bin] [--scenario ok|verbose|fault]
+Usage: tests/qemu/run.py [--image build/crab-boot.bin] [--scenario ok|verbose|fault|usb|menu]
                          [--out build/qemu-ok.png]
 (normally run through the CMake target: cmake --build --preset qemu-test)
 """
@@ -144,6 +144,64 @@ def write_png(path, raw, w, h, stride, scale_down=2):
 
 # ---------------------------------------------------------------- run -----
 
+def guid_bytes(text):
+    """GUID text to its on-disk form (first three fields little-endian)."""
+    import uuid
+    return uuid.UUID(text).bytes_le
+
+
+GPT_ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+GPT_LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+
+
+def make_gpt_disk(size, parts=None):
+    """Raw disk image with a protective MBR and primary and backup GPTs
+    (UEFI 2.10 5.2.3, 5.3), CRCs from zlib (independent of crab-boot's).
+    parts: (type GUID, first LBA, last LBA, name); last LBA -1 = up to
+    the last usable block."""
+    bs = 512
+    blocks = size // bs
+    disk = bytearray(size)
+    n_entries, entry_size = 128, 128
+    array_blocks = n_entries * entry_size // bs
+    first_usable = 2 + array_blocks
+    last_usable = blocks - 2 - array_blocks
+    if parts is None:
+        parts = [(GPT_ESP, 2048, 2048 + 4095, "EFI system"),
+                 (GPT_LINUX, 2048 + 4096, -1, "Linux root")]
+    mbr = bytearray(512)
+    mbr[446 + 4] = 0xEE
+    mbr[446 + 8:446 + 12] = struct.pack("<I", 1)
+    mbr[446 + 12:446 + 16] = struct.pack("<I", min(blocks - 1, 0xFFFFFFFF))
+    mbr[510:512] = b"\x55\xaa"
+    disk[0:512] = mbr
+    array = bytearray(n_entries * entry_size)
+    for i, (tguid, first, last, name) in enumerate(parts):
+        if last < 0:
+            last = last_usable
+        e = guid_bytes(tguid) + guid_bytes(f"00000000-0000-4000-8000-{i + 1:012x}")
+        e += struct.pack("<QQQ", first, last, 0)
+        e += name.encode("utf-16-le").ljust(72, b"\0")
+        array[i * entry_size:(i + 1) * entry_size] = e
+    array_crc = zlib.crc32(array) & 0xFFFFFFFF
+
+    def header(my_lba, alt_lba, entries_lba):
+        h = bytearray(struct.pack(
+            "<8sIIIIQQQQ16sQIII", b"EFI PART", 0x00010000, 92, 0, 0,
+            my_lba, alt_lba, first_usable, last_usable,
+            guid_bytes("12345678-1234-4123-8123-123456789abc"),
+            entries_lba, n_entries, entry_size, array_crc))
+        h[16:20] = struct.pack("<I", zlib.crc32(h) & 0xFFFFFFFF)
+        return bytes(h).ljust(bs, b"\0")
+
+    disk[bs:2 * bs] = header(1, blocks - 1, 2)
+    disk[2 * bs:2 * bs + len(array)] = array
+    backup_array = (blocks - 1 - array_blocks) * bs
+    disk[backup_array:backup_array + len(array)] = array
+    disk[(blocks - 1) * bs:] = header(blocks - 1, 1, blocks - 1 - array_blocks)
+    return disk
+
+
 def build_stub(tmp, bar_pa=None):
     llvm = subprocess.run(["brew", "--prefix", "llvm"], capture_output=True,
                           text=True).stdout.strip()
@@ -166,7 +224,8 @@ def build_stub(tmp, bar_pa=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=os.path.join(ROOT, "build", "crab-boot.bin"))
-    ap.add_argument("--scenario", choices=("ok", "verbose", "fault", "usb"),
+    ap.add_argument("--scenario",
+                    choices=("ok", "verbose", "fault", "usb", "menu"),
                     default="ok")
     ap.add_argument("--out")
     ap.add_argument("--wait", type=float, default=4.0)
@@ -208,7 +267,27 @@ def main():
                          "settles, move the usb-mouse, click and turn the "
                          "wheel through the QEMU monitor, capturing the "
                          "framebuffer after each step")
+    ap.add_argument("--menu-test", action="store_true",
+                    help="headless boot menu test (menu scenario: USB "
+                         "keyboard/mouse, demo entries): drive it with "
+                         "keys, the mouse and a click through the QEMU "
+                         "monitor and check that every step changes the "
+                         "panel; needs a build without CRAB_VERBOSE")
+    ap.add_argument("--swap-test", action="store_true",
+                    help="menu hot-swap test: unplug the drive, plug a "
+                         "disk without a GPT on the same hub port, press "
+                         "R, then put the GPT disk back and press R again; "
+                         "each R must change the panel")
+    ap.add_argument("--no-drive", action="store_true",
+                    help="leave the usb-storage drive off the hub, to see "
+                         "the menu's USB topology line")
+    ap.add_argument("--gpt-damage", choices=("none", "primary", "both"),
+                    default="none",
+                    help="corrupt the primary GPT header (crab-boot must "
+                         "fall back to the backup) or both copies")
     args = ap.parse_args()
+    if args.menu_test or args.swap_test:
+        args.scenario = "menu"
     if args.mouse_test and args.scenario != "usb":
         args.scenario = "usb"
     if args.scroll_test and args.scenario != "usb":
@@ -222,7 +301,7 @@ def main():
         sys.exit(f"{image} not found: build first (cmake --build --preset default)")
 
     with tempfile.TemporaryDirectory() as tmp:
-        with_xhci = args.scenario == "usb"
+        with_xhci = args.scenario in ("usb", "menu")
         stub = build_stub(tmp, XHCI_BAR_PA if with_xhci else None)
         adt = fake_adt(with_xhci)
         adt_kva = ADT_PA - RAM_BASE + VIRT_BASE
@@ -236,6 +315,12 @@ def main():
             cmdline = "debug=0x0 crab-boot-qemu"
             if args.scenario in ("verbose", "usb"):
                 cmdline = "debug=0x0 -v crab-boot-qemu"
+            if args.scenario == "menu":
+                # Boot screen, then the menu: the drive's real notice, or
+                # the fake kernels for the interaction test.
+                cmdline = "debug=0x0 crab-boot-qemu"
+                if args.menu_test:
+                    cmdline += " crab-menu-demo"
             f.write(boot_args(adt_kva, len(adt), cmdline, os.path.getsize(image)))
         adt_path = os.path.join(tmp, "adt.bin")
         with open(adt_path, "wb") as f:
@@ -259,17 +344,32 @@ def main():
         if with_xhci:
             # qemu-xhci on the virt PCIe root; the stub assigns its BAR0.
             usb_disk = os.path.join(tmp, "usb.bin")
+            disk = make_gpt_disk(8 << 20)
+            if args.gpt_damage != "none":
+                disk[512 + 40] ^= 0xFF  # primary: header CRC fails
+            if args.gpt_damage == "both":
+                disk[-512 + 40] ^= 0xFF
             with open(usb_disk, "wb") as f:
-                f.write(b"\0" * (8 << 20))
+                f.write(disk)
             cmd += ["-drive", f"if=none,id=usbhd,file={usb_disk},format=raw",
-                    "-device", "qemu-xhci", "-device", "usb-storage,drive=usbhd",
+                    "-device", "qemu-xhci",
                     # The keyboard sits behind a hub, as on the real
                     # machine (USB-A keyboard on a USB-C hub): the verbose
                     # console's arrow-key scrolling reads its boot reports.
                     "-device", "usb-hub,port=2",
                     "-device", "usb-kbd,port=2.1",
                     # A boot mouse next to it drives the console pointer.
-                    "-device", "usb-mouse,port=2.2"]
+                    "-device", "usb-mouse,port=2.2",
+                    # The drive behind the same hub, as on the machine
+                    # (USB-A SSD on the USB-C hub).
+                    ]
+            if not args.no_drive:
+                cmd += ["-device",
+                        "usb-storage,drive=usbhd,port=2.3,id=usbdisk"]
+            # Second disk for --swap-test: 16 MiB, no partition table.
+            swap_disk = os.path.join(tmp, "usb2.bin")
+            with open(swap_disk, "wb") as f:
+                f.write(bytes(16 << 20))
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
         if args.interactive:
@@ -341,6 +441,123 @@ def main():
             if frames["wheel-down"] == frames["wheel-up"]:
                 sys.exit("mouse-test: FAILED, the wheel-down did not scroll")
             print("mouse-test: OK")
+            return
+        if args.swap_test:
+            stem, ext = os.path.splitext(out_png)
+            time.sleep(args.boot_wait)
+            shots = []
+
+            def mon(cmd, settle=1.0):
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+                time.sleep(settle)
+
+            def shot(tag):
+                raw = os.path.join(tmp, f"swap-{tag}.raw")
+                mon(f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw}\"")
+                shots.append((tag, raw))
+
+            def rkey():
+                mon(f"sendkey r {args.key_hold_ms}", 8.0)
+
+            shot("gpt")
+            mon("device_del usbdisk", 2.0)
+            mon(f"drive_add 0 if=none,id=usbhd2,file={swap_disk},"
+                "format=raw", 0.5)
+            mon("device_add usb-storage,drive=usbhd2,port=2.3,id=usbdisk2",
+                2.0)
+            rkey()
+            shot("nogpt")
+            mon("device_del usbdisk2", 2.0)
+            mon(f"drive_add 0 if=none,id=usbhd3,file={usb_disk},"
+                "format=raw", 0.5)
+            mon("device_add usb-storage,drive=usbhd3,port=2.3,id=usbdisk3",
+                2.0)
+            rkey()
+            shot("back")
+            mon("quit", 0)
+            p.communicate(timeout=60)
+            frames = {}
+            for tag, raw in shots:
+                if os.path.exists(raw):
+                    with open(raw, "rb") as f:
+                        frames[tag] = f.read()
+                    png = f"{stem}-{tag}{ext}"
+                    write_png(png, frames[tag], FB_W, FB_H, FB_STRIDE)
+                    print(f"framebuffer: {png}")
+            if len(frames) != 3:
+                sys.exit("swap-test: FAILED, missing captures")
+            if frames["nogpt"] == frames["gpt"]:
+                sys.exit("swap-test: FAILED, R did not see the new disk")
+            if frames["back"] == frames["nogpt"]:
+                sys.exit("swap-test: FAILED, R did not see the GPT disk "
+                         "come back")
+            print("swap-test: OK")
+            return
+        if args.menu_test:
+            stem, ext = os.path.splitext(out_png)
+            print(f"menu-test: waiting {args.boot_wait:.0f}s for the menu",
+                  flush=True)
+            time.sleep(args.boot_wait)
+            captures = []
+
+            def monitor(cmd, settle=1.0):
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+                time.sleep(settle)
+
+            def capture(tag):
+                raw = os.path.join(tmp, f"menu-{tag}.raw")
+                monitor(f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw}\"",
+                        1.0)
+                captures.append((tag, raw))
+
+            def key(k):
+                monitor(f"sendkey {k} {args.key_hold_ms}",
+                        args.key_hold_ms / 1000.0 + args.key_gap + 1.0)
+
+            # Each step must change the panel; "rescan" must bring the
+            # first screen back (selection reset to the first row).
+            steps = [("base", None),
+                     ("right", lambda: key("right")),
+                     ("enter", lambda: key("ret")),
+                     ("macos", lambda: [key("right"), key("right"),
+                                        key("ret")]),
+                     # The pointer starts at the panel center; the first
+                     # tile sits ~620 px left and ~100 px below it with
+                     # the demo entries (2 px per count).
+                     ("moved", lambda: [monitor("mouse_move -31 5", 0.3)
+                                        for _ in range(10)]),
+                     # A click chooses the tile, a second one selects it.
+                     ("clicked", lambda: [monitor("mouse_button 1", 0.5),
+                                          monitor("mouse_button 0", 1.5)]),
+                     ("activated", lambda: [monitor("mouse_button 1", 0.5),
+                                            monitor("mouse_button 0", 1.5)]),
+                     ("rescan", lambda: [key("r"), time.sleep(3.0)])]
+            for tag, act in steps:
+                if act:
+                    act()
+                capture(tag)
+            monitor("quit", 0)
+            p.communicate(timeout=60)
+            frames = {}
+            for tag, raw in captures:
+                if not os.path.exists(raw):
+                    continue
+                png = f"{stem}-{tag}{ext}"
+                with open(raw, "rb") as f:
+                    frames[tag] = f.read()
+                write_png(png, frames[tag], FB_W, FB_H, FB_STRIDE)
+                print(f"framebuffer: {png}")
+            if len(frames) != len(steps):
+                sys.exit("menu-test: FAILED, missing captures")
+            prev = None
+            for tag, _ in steps:
+                if prev and frames[tag] == frames[prev]:
+                    sys.exit(f"menu-test: FAILED, '{tag}' did not change "
+                             "the panel")
+                prev = tag
+            print("menu-test: OK")
             return
         if args.scroll_test:
             stem, ext = os.path.splitext(out_png)

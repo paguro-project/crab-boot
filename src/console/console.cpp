@@ -19,6 +19,7 @@
 
 #include "console.h"
 #include "fb.h"
+#include "pointer.h"
 #include "sysreg.h"
 #include "text.h"
 
@@ -64,147 +65,32 @@ bool consoleReady(void)
 	return con.ready;
 }
 
-/*
- * Mouse pointer drawn over the console. The panel cannot be read cheaply
- * and the text layer redraws cells at any time, so the pointer keeps the
- * pixels it covers (saveUnder) and every console drawing path hides it
- * when it touches the covered area (pointerGuard), then shows it again
- * once done (pointerRestore), reading the new pixels back.
- *
- * Arrow bitmap, hotspot top-left: 'X' outline, '.' fill, ' ' clear.
- */
-static const char *const arrow[] = {
-	"X           ",
-	"XX          ",
-	"X.X         ",
-	"X..X        ",
-	"X...X       ",
-	"X....X      ",
-	"X.....X     ",
-	"X......X    ",
-	"X.......X   ",
-	"X........X  ",
-	"X.........X ",
-	"X......XXXXX",
-	"X...X..X    ",
-	"X..XX..X    ",
-	"X.X  X..X   ",
-	"XX   X..X   ",
-	"X     X..X  ",
-	"      X..X  ",
-	"       XX   ",
-};
-constexpr u32 arrowW = 12;
-constexpr u32 arrowH = arraySize(arrow);
-/* Doubled on panels wider than 2000 px (the 2560x1600 Retina one). */
-constexpr u32 arrowMaxScale = 2;
-constexpr u32 ptrMaxW = arrowW * arrowMaxScale;
-constexpr u32 ptrMaxH = arrowH * arrowMaxScale;
-
-static struct {
-	bool on;      /* wanted on screen */
-	bool drawn;   /* currently on the panel */
-	bool guarded; /* hidden by a drawing path, to be restored */
-	u32 x, y;     /* hotspot */
-	u32 w, h;     /* drawn size, clipped at the panel edges */
-	u32 scale;
-	u32 saveUnder[ptrMaxW * ptrMaxH];
-	u32 composed[ptrMaxW * ptrMaxH];
-} ptr;
-
-static void pointerHide(void)
+void consoleRelease(void)
 {
-	if (!ptr.drawn)
-		return;
-	fbBlit(ptr.x, ptr.y, ptr.w, ptr.h, ptr.saveUnder);
-	ptr.drawn = false;
+	con.ready = false;
 }
 
-static void pointerDraw(void)
-{
-	if (ptr.drawn || !ptr.on)
-		return;
-	if (!ptr.scale)
-		ptr.scale = fbWidth() > 2000 ? arrowMaxScale : 1;
-	u32 fullW = arrowW * ptr.scale, fullH = arrowH * ptr.scale;
-	ptr.w = fbWidth() - ptr.x < fullW ? fbWidth() - ptr.x : fullW;
-	ptr.h = fbHeight() - ptr.y < fullH ? fbHeight() - ptr.y : fullH;
-
-	fbRead(ptr.x, ptr.y, ptr.w, ptr.h, ptr.saveUnder);
-	u32 black = fbColor(0x000000), white = fbColor(0xffffff);
-	for (u32 j = 0; j < ptr.h; j++) {
-		const char *row = arrow[j / ptr.scale];
-		for (u32 i = 0; i < ptr.w; i++) {
-			char c = row[i / ptr.scale];
-			u32 k = j * ptr.w + i;
-			/* macOS pointer: black fill, white outline. */
-			ptr.composed[k] = c == 'X' ? white
-					: c == '.' ? black
-						   : ptr.saveUnder[k];
-		}
-	}
-	fbBlit(ptr.x, ptr.y, ptr.w, ptr.h, ptr.composed);
-	ptr.drawn = true;
-}
-
-/* Called before drawing the rectangle: hides the pointer if it overlaps. */
-static void pointerGuard(u32 x, u32 y, u32 w, u32 h)
-{
-	if (!ptr.drawn)
-		return;
-	if (x >= ptr.x + ptr.w || ptr.x >= x + w || y >= ptr.y + ptr.h ||
-	    ptr.y >= y + h)
-		return;
-	pointerHide();
-	ptr.guarded = true;
-}
-
-/* Called after a drawing path: puts a guarded pointer back. */
-static void pointerRestore(void)
-{
-	if (!ptr.guarded)
-		return;
-	ptr.guarded = false;
-	pointerDraw();
-}
-
+/* The pointer overlay lives in pointer.cpp; the console only guards its
+ * drawing paths and maps the hotspot to a cell. */
 void consolePointerShow(bool on)
 {
-	if (!con.ready)
-		return;
-	if (on && !ptr.on) {
-		ptr.x = fbWidth() / 2;
-		ptr.y = fbHeight() / 2;
-	}
-	ptr.on = on;
-	if (on)
-		pointerDraw();
-	else
-		pointerHide();
+	if (con.ready)
+		pointerShow(on);
 }
 
 void consolePointerMove(s32 dx, s32 dy)
 {
-	if (!con.ready || !ptr.on || (!dx && !dy))
-		return;
-	s64 x = (s64)ptr.x + dx, y = (s64)ptr.y + dy;
-	s64 maxX = (s64)fbWidth() - 1, maxY = (s64)fbHeight() - 1;
-	x = x < 0 ? 0 : x > maxX ? maxX : x;
-	y = y < 0 ? 0 : y > maxY ? maxY : y;
-	if ((u32)x == ptr.x && (u32)y == ptr.y)
-		return;
-	pointerHide();
-	ptr.x = (u32)x;
-	ptr.y = (u32)y;
-	pointerDraw();
+	if (con.ready)
+		pointerMove(dx, dy);
 }
 
 bool consolePointerCell(u32 *col, u32 *row)
 {
-	if (!con.ready || !ptr.on)
+	u32 x, y;
+	if (!con.ready || !pointerPos(&x, &y))
 		return false;
-	*col = ptr.x / con.face->cellWidth;
-	*row = ptr.y / con.face->lineHeight;
+	*col = x / con.face->cellWidth;
+	*row = y / con.face->lineHeight;
 	return *col < con.cols && *row < con.rows;
 }
 

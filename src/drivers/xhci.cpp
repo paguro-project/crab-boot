@@ -43,6 +43,8 @@ constexpr u32 crcrRcs = 1u << 0;
 constexpr u32 trbCycle = 1u << 0;
 constexpr u32 trbToggleCycle = 1u << 1; /* Link TRB */
 constexpr u32 trbIsp = 1u << 2;        /* interrupt on short packet */
+constexpr u32 trbChain = 1u << 4;
+constexpr u32 trbTdSizeShift = 17;     /* status DW2 21:17 */
 constexpr u32 trbIoc = 1u << 5;
 constexpr u32 trbIdt = 1u << 6; /* setup TRB: immediate data */
 constexpr u32 trbTypeShift = 10;
@@ -63,6 +65,7 @@ constexpr u32 trbData = 3;
 constexpr u32 trbStatus = 4;
 constexpr u32 trbLink = 6;
 constexpr u32 cmdEnableSlot = 9;
+constexpr u32 cmdDisableSlot = 10;
 constexpr u32 cmdAddressDevice = 11;
 constexpr u32 cmdConfigureEndpoint = 12;
 constexpr u32 cmdEvaluateContext = 13;
@@ -101,6 +104,12 @@ constexpr u32 epTypeShift = 3;
 constexpr u32 epMpsShift = 16;
 constexpr u32 epTypeControl = 4;
 constexpr u32 epTypeIntIn = 7;
+constexpr u32 epTypeBulkOut = 2;
+constexpr u32 epTypeBulkIn = 6;
+constexpr u32 epMaxBurstShift = 8;
+/* Average TRB length for bulk endpoints: "a reasonable initial value"
+ * is 3 KiB (xHCI 4.14.1.1). */
+constexpr u32 bulkAvgTrb = 3072;
 constexpr u32 epMaxEsitShift = 16;
 
 /* Interrupter 0, relative to the runtime space (xHCI 5.5.2): the first
@@ -122,6 +131,7 @@ constexpr u32 portChangeBits = 0x7fu << 17;
 constexpr u32 cmdRingTrbs = 16;
 constexpr u32 ep0RingTrbs = 32;
 constexpr u32 intRingTrbs = 8;
+constexpr u32 bulkRingTrbs = 32;
 constexpr u32 eventRingTrbs = 64;
 constexpr u32 maxScratchpads = 4;
 constexpr u32 pageSize = 4096;
@@ -130,6 +140,7 @@ constexpr u32 devSlots = Xhci::maxDevices + 1; /* slot 0 = scratchpad */
 alignas(64) static struct trb cmdRingMem[cmdRingTrbs];
 alignas(64) static struct trb ep0RingMem[devSlots][ep0RingTrbs];
 alignas(64) static struct trb intRingMem[Xhci::maxIntEps][intRingTrbs];
+alignas(64) static struct trb bulkRingMem[Xhci::maxBulkEps][bulkRingTrbs];
 alignas(64) static struct trb eventRing[eventRingTrbs];
 alignas(64) static u64 dcbaa[devSlots];
 /*
@@ -383,6 +394,9 @@ bool Xhci::handleEvent()
 				intHit = true;
 			}
 		}
+		if (!intHit && bulkEvent(slot, dci, t->param, cc,
+					 status & 0xffffff))
+			intHit = true;
 		if (!intHit && dci == 1) {
 			ctrlDone_ = true;
 			ctrlCc_ = cc;
@@ -480,6 +494,7 @@ u8 Xhci::addressDevice(const struct usbAttach &at)
 		printf("xhci: address device slot %u speed %u: cc %u usbsts "
 		       "0x%08x\n",
 		       slot, speed, cc, rd32(capLen_ + opUsbsts));
+		disableSlot(slot);
 		return 0;
 	}
 	/* SET_ADDRESS recovery interval: 2 ms (USB 2.0 9.2.6.3); 10 ms
@@ -488,6 +503,24 @@ u8 Xhci::addressDevice(const struct usbAttach &at)
 	while (timerMs() < end) {
 	}
 	return slot;
+}
+
+bool Xhci::disableSlot(u8 slot)
+{
+	if (!slot || slot > maxDevices)
+		return false;
+	ep0Ring_[slot].base = nullptr;
+	slotCtxHi_[slot] = 0;
+	/* Its endpoints go back to the free pool; handles held by callers
+	 * become invalid (the transfer calls check the slot). */
+	for (u32 i = 0; i < intCount_; i++)
+		if (intEps_[i].slot == slot)
+			intEps_[i].slot = 0;
+	for (u32 i = 0; i < bulkCount_; i++)
+		if (bulkEps_[i].slot == slot)
+			bulkEps_[i].slot = 0;
+	return command(0, trbType(cmdDisableSlot) |
+				  ((u32)slot << trbSlotShift)) == ccSuccess;
 }
 
 bool Xhci::setEp0Mps(u8 slot, u16 mps)
@@ -620,12 +653,17 @@ static u8 intErrPrints = 0;
 
 s32 Xhci::configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval)
 {
-	if (!slot || slot > maxDevices || !epNum || epNum > 15 ||
-	    intCount_ >= maxIntEps)
+	if (!slot || slot > maxDevices || !epNum || epNum > 15)
+		return -1;
+	/* First free entry: disableSlot gives back a gone device's. */
+	u32 idx = 0;
+	while (idx < maxIntEps && intEps_[idx].slot)
+		idx++;
+	if (idx >= maxIntEps)
 		return -1;
 	u8 dci = (u8)(epNum * 2 + 1); /* IN endpoints have odd DCIs */
-	struct intEp &ie = intEps_[intCount_];
-	struct trb *ringMem = intRingMem[intCount_];
+	struct intEp &ie = intEps_[idx];
+	struct trb *ringMem = intRingMem[idx];
 
 	ie.ring.reset(ringMem, intRingTrbs);
 
@@ -668,12 +706,14 @@ s32 Xhci::configureInterruptIn(u8 slot, u8 epNum, u16 mps, u8 bInterval)
 	ie.dci = dci;
 	ie.armed = false;
 	ie.done = false;
-	return (s32)intCount_++;
+	if (idx >= intCount_)
+		intCount_ = idx + 1;
+	return (s32)idx;
 }
 
 bool Xhci::pollInterruptIn(s32 ep, u8 *buf, u32 len)
 {
-	if (ep < 0 || (u32)ep >= intCount_)
+	if (ep < 0 || (u32)ep >= intCount_ || !intEps_[ep].slot)
 		return false;
 	struct intEp &ie = intEps_[ep];
 
@@ -696,4 +736,177 @@ bool Xhci::pollInterruptIn(s32 ep, u8 *buf, u32 len)
 		       ie.slot, ie.dci, ie.cc);
 	}
 	return ie.cc == ccSuccess || ie.cc == ccShortPacket;
+}
+
+/*
+ * Bulk endpoints (USB 2.0 5.8, xHCI 4.14). The endpoint context is set
+ * up like the interrupt one above; a transfer is one TD of Normal TRBs
+ * chained with CH, each interrupting on a short packet (ISP) and the
+ * last on completion (IOC). TD Size counts the max-size packets still
+ * to come after each TRB (xHCI 4.11.2.4), as linux xhci-ring.c
+ * xhci_td_remainder computes it.
+ */
+s32 Xhci::configureBulk(u8 slot, u8 epAddr, u16 mps, u8 maxBurst)
+{
+	u8 num = epAddr & 0x0f;
+	bool in = epAddr & 0x80;
+	if (!slot || slot > maxDevices || !num || !mps)
+		return -1;
+	u32 idx = 0;
+	while (idx < maxBulkEps && bulkEps_[idx].slot)
+		idx++;
+	if (idx >= maxBulkEps)
+		return -1;
+	u8 dci = (u8)(num * 2 + (in ? 1 : 0));
+	struct bulkEp &be = bulkEps_[idx];
+	struct trb *ringMem = bulkRingMem[idx];
+
+	be.ring.reset(ringMem, bulkRingTrbs);
+
+	inputReset();
+	inCtx(0)[1] = (1u << 0) | (1u << dci);
+	u32 *sl = inSlot();
+	for (u32 i = 0; i < 8; i++)
+		sl[i] = outEntry(slot, 0)[i];
+	u32 entries = (sl[0] & slotEntriesMask) >> slotEntriesShift;
+	if (slotCtxHi_[slot] > entries)
+		entries = slotCtxHi_[slot];
+	if (entries < dci)
+		entries = dci;
+	slotCtxHi_[slot] = (u8)entries;
+	sl[0] = (sl[0] & ~slotEntriesMask) | (entries << slotEntriesShift);
+
+	u32 *ep = inEp(dci);
+	ep[0] = 0; /* no interval, no streams */
+	ep[1] = (3u << epCerrShift) |
+		((in ? epTypeBulkIn : epTypeBulkOut) << epTypeShift) |
+		((u32)maxBurst << epMaxBurstShift) | ((u32)mps << epMpsShift);
+	ep[2] = (u32)pa(ringMem) | 1; /* DCS = 1 */
+	ep[3] = (u32)(pa(ringMem) >> 32);
+	ep[4] = bulkAvgTrb; /* max ESIT payload 0: not periodic */
+
+	u32 cc = command(pa(inputMem), trbType(cmdConfigureEndpoint) |
+						 ((u32)slot << trbSlotShift));
+	if (cc != ccSuccess) {
+		printf("xhci: Configure Endpoint (bulk) failed, cc %u\n", cc);
+		return -1;
+	}
+	printf("xhci: bulk-%s slot %u ep 0x%02x -> dci %u, mps %u, burst %u\n",
+	       in ? "in" : "out", slot, epAddr, dci, mps, maxBurst);
+	be.slot = slot;
+	be.dci = dci;
+	be.addr = epAddr;
+	be.nTrb = 0;
+	be.done = false;
+	if (idx >= bulkCount_)
+		bulkCount_ = idx + 1;
+	return (s32)idx;
+}
+
+u8 Xhci::bulkAddr(s32 ep) const
+{
+	return ep >= 0 && (u32)ep < bulkCount_ && bulkEps_[ep].slot
+		       ? bulkEps_[ep].addr
+		       : 0;
+}
+
+bool Xhci::bulkEvent(u8 slot, u32 dci, u64 trbPa, u32 cc, u32 residue)
+{
+	for (u32 i = 0; i < bulkCount_; i++) {
+		struct bulkEp &be = bulkEps_[i];
+		if (be.slot != slot || be.dci != dci)
+			continue;
+		/* Bytes of the TD up to the TRB the event names; an event
+		 * for none of them belongs to an earlier TD. */
+		u32 moved = 0;
+		for (u32 k = 0; k < be.nTrb; k++) {
+			if (be.trbPa[k] == trbPa) {
+				u32 len = be.trbLen[k];
+				be.actual = moved +
+					    (residue < len ? len - residue : 0);
+				be.cc = cc;
+				be.done = true;
+				return true;
+			}
+			moved += be.trbLen[k];
+		}
+		return true; /* stale event of this endpoint: dropped */
+	}
+	return false;
+}
+
+bool Xhci::resetBulk(s32 ep)
+{
+	if (ep < 0 || (u32)ep >= bulkCount_ || !bulkEps_[ep].slot)
+		return false;
+	struct bulkEp &be = bulkEps_[ep];
+	u32 state = outEntry(be.slot, be.dci)[0] & 7;
+	u32 sel = ((u32)be.slot << trbSlotShift) | ((u32)be.dci << trbEpShift);
+	if (state == epStateHalted)
+		command(0, trbType(cmdResetEndpoint) | sel);
+	else if (state == epStateRunning)
+		command(0, trbType(cmdStopEndpoint) | sel);
+	/* Drop whatever is left of the failed TD: dequeue = enqueue. */
+	u64 deq = pa(&be.ring.base[be.ring.enq]) | (be.ring.cycle ? 1 : 0);
+	be.nTrb = 0;
+	return command(deq, trbType(cmdSetTrDequeue) | sel) == ccSuccess;
+}
+
+u32 Xhci::bulkTransfer(s32 ep, u8 *buf, u32 len, u32 ms, u32 *actual)
+{
+	*actual = 0;
+	if (ep < 0 || (u32)ep >= bulkCount_ || !bulkEps_[ep].slot || !len ||
+	    len > maxBulkBytes)
+		return ccTimeout;
+	struct bulkEp &be = bulkEps_[ep];
+	bool in = be.addr & 0x80;
+	u32 mps = (outEntry(be.slot, be.dci)[1] >> epMpsShift) & 0xffff;
+	if (!mps)
+		mps = 512;
+	u32 totalPackets = (len + mps - 1) / mps;
+
+	/* Split at 64 KiB boundaries. */
+	u64 addr = pa(buf);
+	u32 left = len, sent = 0, n = 0;
+	struct trb *first = nullptr;
+	while (left && n < tdMax) {
+		u32 room = (u32)(0x10000 - (addr & 0xffff));
+		u32 chunk = left < room ? left : room;
+		sent += chunk;
+		left -= chunk;
+		u32 packetsDone = (sent + mps - 1) / mps;
+		u32 tdSize = left ? totalPackets - packetsDone : 0;
+		if (tdSize > 31)
+			tdSize = 31;
+		u32 control = trbType(trbNormal) | trbIsp |
+			      (left ? trbChain : trbIoc);
+		/* The first TRB gets its cycle bit last (see controlOnce). */
+		struct trb *t = be.ring.push(addr, chunk |
+						(tdSize << trbTdSizeShift),
+					     control, n == 0);
+		if (!first)
+			first = t;
+		be.trbPa[n] = pa(t);
+		be.trbLen[n] = chunk;
+		n++;
+		addr += chunk;
+	}
+	be.nTrb = n;
+	be.done = false;
+	be.actual = 0;
+	first->control ^= trbCycle;
+	ringDoorbell(be.slot, be.dci);
+
+	if (!waitFor(be.done, ms)) {
+		printf("xhci: bulk-%s ep 0x%02x: timeout after %u ms\n",
+		       in ? "in" : "out", be.addr, ms);
+		resetBulk(ep);
+		return ccTimeout;
+	}
+	*actual = be.actual;
+	u32 cc = be.cc;
+	be.nTrb = 0;
+	if (cc != ccSuccess && cc != ccShortPacket)
+		resetBulk(ep);
+	return cc;
 }
