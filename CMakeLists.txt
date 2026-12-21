@@ -194,6 +194,7 @@ add_executable(crab-boot
   src/menu/menu.cpp
   # dt: device tree fix-ups
   src/dt/dt.cpp
+  src/dt/atc.cpp
   src/boot/linux.cpp
   ${CRAB_LIBFDT_SOURCES}
   # drivers: internal input stack (SPI HID over SIO)

@@ -27,9 +27,11 @@ MP=$(diskutil info "$PART" | sed -n 's/^ *Mount Point: *//p')
 echo "EFI partition mounted on $MP"
 
 # -X: no extended attributes, so no AppleDouble ._ files on the FAT.
+# Entries the stage no longer has (old debug ones) go first.
+rm -f "$MP"/loader/entries/debug-*.conf
 cp -RX "$STAGE/." "$MP/"
 sync
-for f in paguro/Image paguro/t8103-j313.dtb loader/entries/paguro.conf; do
+for f in paguro/Image paguro/t8103-j313-paguro.dtb loader/entries/paguro.conf; do
     a=$(shasum -a 256 "$STAGE/$f" | cut -d' ' -f1)
     b=$(shasum -a 256 "$MP/$f" | cut -d' ' -f1)
     [ "$a" = "$b" ] && echo "ok  $f" || { echo "MISMATCH $f" >&2; exit 1; }

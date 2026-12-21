@@ -15,6 +15,17 @@ echo " model: $(cat /proc/device-tree/model 2>/dev/null)"
 echo " cpus:  $(grep -c ^processor /proc/cpuinfo)"
 echo " mem:   $(grep MemTotal /proc/meminfo)"
 echo " cmdline: $(cat /proc/cmdline)"
+echo " $(busybox | head -n 1)"
+sed -n 's/^N: Name=/ input: /p' /proc/bus/input/devices
+echo "=============================================="
+dmesg | grep -i 'paguro-spi-hid' | tail -n 8
+# USB: what the Type-C/dwc3 chain found, then the devices themselves.
+sleep 3
+dmesg | grep -iE 'dwc3|atcphy|tps6598|cd321|xhci|usb [0-9]' | tail -n 10
+for d in /sys/bus/usb/devices/*; do
+    [ -e "$d/idVendor" ] || continue
+    echo " usb $(basename "$d"): $(cat "$d/idVendor"):$(cat "$d/idProduct") $(cat "$d/product" 2>/dev/null)"
+done
 echo "=============================================="
 echo
 

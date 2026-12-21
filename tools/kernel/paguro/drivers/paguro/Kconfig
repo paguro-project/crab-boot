@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+menu "Paguro drivers"
+
+config PAGURO_SPI_HID
+	tristate "Apple M1 internal SPI keyboard and trackpad (Paguro)"
+	depends on SPI && INPUT && OF
+	depends on ARCH_APPLE || COMPILE_TEST
+	select CRC16
+	help
+	  Internal keyboard and trackpad of the MacBook Air (M1, 2020)
+	  behind the spi3 controller, bound through the
+	  "paguro,apple-spi-hid" device tree node.
+
+endmenu

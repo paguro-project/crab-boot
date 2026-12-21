@@ -1,0 +1,4 @@
+# Extra boot entries for bisecting a boot that stops before the console
+# exists: the same Image and dtb with extra options, e.g.
+#   debug-sem-dart|Paguro sem DART|loglevel=7 initcall_blacklist=apple_dart_driver_init
+# Format: <file name>|<title>|<extra options>. No lines: no extra entries.

@@ -41,6 +41,10 @@ bool linuxLoad(const struct bootArgs *ba, u64 crabEnd,
  * when missing (see linux.cpp). */
 const char *linuxBootArgs();
 
+/* What the last linuxLoad did beyond the files (USB-C PHY tunables),
+ * empty if nothing to say. */
+const char *linuxNote();
+
 /* Enters the kernel (DAIF masked, MMU off, x0 = dtb). Devices crab-boot
  * started must be stopped first. Does not return. */
 [[noreturn]] void linuxStart(const struct linuxLayout &l);

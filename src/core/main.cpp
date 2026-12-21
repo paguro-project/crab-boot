@@ -38,7 +38,7 @@
  * between uncommitted iterations, the tag does. Lets a photo of the panel
  * identify the running image (b17 = i2c + CD3217 USB-C controller woken
  * to S0 before the USB bring-up). */
-static constexpr const char *crabBuildTag = "b35";
+static constexpr const char *crabBuildTag = "b36";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -1793,7 +1793,12 @@ static void menuBoot(u32 ref)
 	       l.initrdSize >> 10, l.rsvBase, l.rsvSize);
 
 	char l2[96];
-	snprintf(l1, sizeof(l1), "Starting %s", e.title);
+	if (linuxNote()[0])
+		snprintf(l1, sizeof(l1), "Starting %s (%s)", e.title,
+			 linuxNote());
+	else
+		snprintf(l1, sizeof(l1), "Starting %s", e.title);
+	printf("e5: %s\n", linuxNote());
 	snprintf(l2, sizeof(l2), "%s", linuxBootArgs());
 	menuNotice(false, l1, l2);
 	/* Nothing of crab-boot may run or DMA once Linux owns the RAM. */

@@ -15,7 +15,9 @@
  */
 
 #include "linux.h"
+#include "atc.h"
 #include "dt.h"
+#include "printf.h"
 #include "string.h"
 
 extern "C" {
@@ -23,7 +25,7 @@ extern "C" {
 }
 
 constexpr u64 sz2M = 0x200000ull;
-constexpr u32 dtbSlack = 0x10000; /* room for the properties dt.cpp adds */
+constexpr u32 dtbSlack = 0x40000; /* room for dt.cpp and the PHY tunables */
 constexpr u32 imageMagic = 0x644d5241;
 
 static u64 alignUp(u64 v, u64 a)
@@ -63,6 +65,7 @@ static const char *const requiredArgs[] = { "maxcpus=", "pd_ignore_unused",
 static const char *const requiredValue[] = { "maxcpus=1", "pd_ignore_unused",
 					      "clk_ignore_unused" };
 static char gArgs[512];
+static char gNote[64];
 
 /* True if `opts` has a word starting with `key` ("maxcpus=" or a flag). */
 static bool hasArg(const char *opts, const char *key)
@@ -102,6 +105,11 @@ static const char *bootArgsFor(const char *opts)
 		n += add;
 	}
 	return gArgs;
+}
+
+const char *linuxNote()
+{
+	return gNote;
 }
 
 const char *linuxBootArgs()
@@ -265,6 +273,21 @@ bool linuxLoad(const struct bootArgs *ba, u64 crabEnd,
 		*err = where ? where : fdt_strerror(r);
 		return false;
 	}
+	/* USB-C PHY calibration from the ADT (atc.h); never fatal. */
+	struct adt adt;
+	bool haveAdt = adtInit(&adt,
+			       (const void *)(uintptrT)baKvaToPa(ba, ba->deviceTree),
+			       ba->deviceTreeSize);
+	struct atcResult atc = dtSetAtcTunables(fdt, haveAdt ? &adt : nullptr);
+	if (atc.err)
+		snprintf(gNote, sizeof(gNote), "USB-C PHY: %u ok, %s", atc.phys,
+			 atc.err);
+	else if (atc.phys)
+		snprintf(gNote, sizeof(gNote), "USB-C PHY: %u ok (%u tunables)",
+			 atc.phys, atc.triples);
+	else
+		gNote[0] = 0;
+
 	r = fdt_pack(fdt);
 	if (r < 0) {
 		*err = fdt_strerror(r);
