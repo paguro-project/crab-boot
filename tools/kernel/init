@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+# Paguro test initramfs: proves the kernel came up, then keeps a shell.
+/bin/busybox --install -s /bin
+mount -t devtmpfs dev /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+# The initramfs has no /dev/console node: the kernel started /init
+# without one, so take the console from devtmpfs now.
+exec 0</dev/console 1>/dev/console 2>&1
+
+echo
+echo "=============================================="
+echo " Paguro: Linux $(uname -r) is running"
+echo " model: $(cat /proc/device-tree/model 2>/dev/null)"
+echo " cpus:  $(grep -c ^processor /proc/cpuinfo)"
+echo " mem:   $(grep MemTotal /proc/meminfo)"
+echo " cmdline: $(cat /proc/cmdline)"
+echo "=============================================="
+echo
+
+while true; do
+    setsid cttyhack sh
+    sleep 1
+done
