@@ -1,0 +1,17 @@
+Add Q_OS_PAGURO for crab-boot's bare-metal target (__paguro__).
+
+Everything else follows the generic Q_OS_UNIX paths.
+
+diff --git a/src/corelib/global/qsystemdetection.h b/src/corelib/global/qsystemdetection.h
+index 16f8452..f61a45c 100644
+--- a/src/corelib/global/qsystemdetection.h
++++ b/src/corelib/global/qsystemdetection.h
+@@ -129,6 +129,8 @@
+ #  define Q_OS_INTEGRITY
+ #elif defined(__rtems__)
+ #  define Q_OS_RTEMS
++#elif defined(__paguro__)
++#  define Q_OS_PAGURO
+ #elif defined(__vxworks)
+ #  define Q_OS_VXWORKS
+ #elif defined(__HAIKU__)

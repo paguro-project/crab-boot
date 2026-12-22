@@ -1,0 +1,18 @@
+quick: no RHI shader resources on Paguro (software scene graph only).
+
+--- a/src/quick/CMakeLists.txt
++++ b/src/quick/CMakeLists.txt
+@@ -261,6 +261,13 @@ qt_internal_extend_target(qtquick2plugin
+     LIBRARIES Qt::QuickPrivate
+ )
+ 
++# crab-boot (Paguro) renders with the software adaptation only: the RHI
++# renderer's shaders would be ~0.5 MiB of resources nothing loads.
++if(CMAKE_SYSTEM_NAME STREQUAL "Paguro")
++    function(qt_internal_add_shaders)
++    endfunction()
++endif()
++
+ qt_internal_add_shaders(Quick "scenegraph_shaders"
+     SILENT
+     BATCHABLE

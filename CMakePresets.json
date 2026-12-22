@@ -12,6 +12,20 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64-none-elf.cmake"
+    },
+    {
+      "name": "qt",
+      "displayName": "crab-boot with the QML boot menu (CRAB_QT, docs/QT.md)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-qtui",
+      "toolchainFile": "${sourceDir}/qt/toolchain-paguro.cmake",
+      "cacheVariables": {
+        "CRAB_QT": "ON",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/build-qt/qt",
+        "CRAB_QT_SYSROOT": "${sourceDir}/build-qt/sysroot",
+        "CRAB_QT_PREFIX": "${sourceDir}/build-qt/qt",
+        "QT_HOST_PATH": "/opt/Qt/6.12.0/macos"
+      }
     }
   ],
   "buildPresets": [
@@ -32,6 +46,10 @@
       "targets": [
         "deploy"
       ]
+    },
+    {
+      "name": "qt",
+      "configurePreset": "qt"
     }
   ]
 }

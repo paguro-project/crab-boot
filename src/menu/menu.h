@@ -2,6 +2,7 @@
 #pragma once
 
 #include "entries.h"
+#include "notice.h"
 
 struct menuHooks {
 	/* One non-blocking pass over the input devices into the input
@@ -14,9 +15,8 @@ struct menuHooks {
 	void (*boot)(u32 ref);
 };
 
-/* Shows two lines in the notice area (progress, errors) while the menu
- * runs; `warn` draws the first one in the accent color. */
-void menuNotice(bool warn, const char *l1, const char *l2);
+/* menuNotice (notice.h): while menuRun runs, the notice area under the
+ * entries shows it; `warn` draws the first line in the accent color. */
 
 /*
  * Boot menu: the entries in `scan`, chosen with the arrow keys and Enter
@@ -24,6 +24,8 @@ void menuNotice(bool warn, const char *l1, const char *l2);
  * Selecting a kernel calls hooks.boot; selecting macOS explains Apple's
  * startup picker. Takes over the whole panel and never returns (a
  * started kernel does not come back). fbInit() must have succeeded.
+ * `first`, when set, is the scan to start with (the boot already did
+ * it); otherwise the menu scans first.
  */
 [[noreturn]] void menuRun(const char *version, const struct menuHooks &hooks,
-			  bool pointer);
+			  bool pointer, const struct bootScan *first = nullptr);

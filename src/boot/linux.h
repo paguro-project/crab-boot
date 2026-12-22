@@ -28,11 +28,13 @@ using linuxStatusFn = void (*)(const char *what, u32 done, u32 total);
 
 /*
  * Reads the entry's files from `v` and prepares the device tree.
- * `crabEnd` is the first byte above crab-boot (its stack top): nothing
- * may be loaded below it. On failure returns false with *err set; the
- * machine is untouched apart from RAM above topOfKernelData.
+ * `crabEnd` is the first byte above crab-boot's image: nothing may be
+ * loaded below it. `loadEnd`, when not 0, is the first byte that must
+ * stay untouched above (memory still in use while loading). On failure
+ * returns false with *err set; the machine is untouched apart from RAM
+ * above topOfKernelData.
  */
-bool linuxLoad(const struct bootArgs *ba, u64 crabEnd,
+bool linuxLoad(const struct bootArgs *ba, u64 crabEnd, u64 loadEnd,
 	       const struct fatVolume &v, const struct blsEntry &e,
 	       struct linuxLayout &l, linuxStatusFn status, const char **err);
 

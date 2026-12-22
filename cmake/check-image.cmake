@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Sanity checks on the linked image (cmake -P, run after every build):
-#  - only R_AARCH64_RELATIVE dynamic relocations (start.S handles no others)
+#  - only R_AARCH64_RELATIVE dynamic relocations, plain or packed (.relr.dyn);
+#    start.S handles no others
 #  - _start is at offset 0 (the kmutil entry point)
 #  - the exception vectors are 2 KiB aligned
 #  - the raw image size is a multiple of the 16 KiB page size
@@ -18,6 +19,11 @@ foreach(t IN LISTS types)
   endif()
   math(EXPR nrel "${nrel} + 1")
 endforeach()
+# Packed relative relocations (.relr.dyn, decoded by start.S) are relative
+# by definition; count them as well.
+if(relocs MATCHES "'\\.relr\\.dyn' at offset 0x[0-9a-f]+ contains ([0-9]+) entries")
+  math(EXPR nrel "${nrel} + ${CMAKE_MATCH_1}")
+endif()
 
 execute_process(COMMAND ${READELF} -s ${ELF} OUTPUT_VARIABLE syms
                 COMMAND_ERROR_IS_FATAL ANY)
@@ -49,4 +55,4 @@ if(NOT rem EQUAL 0)
   message(FATAL_ERROR "check: image is ${binsize} bytes, not a multiple of 16 KiB")
 endif()
 
-message(STATUS "check: ok, ${binsize} bytes (${nrel} relative relocations)")
+message(STATUS "check: ok, ${binsize} bytes (${nrel} relative relocation entries)")
