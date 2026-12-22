@@ -393,11 +393,6 @@ static void select(u32 i)
 	drawTile(i);
 }
 
-void menuNotice(bool warn, const char *l1, const char *l2)
-{
-	setNotice(warn, l1, l2);
-}
-
 /* Enter, Continue or a second click: start the kernel, or explain how
  * macOS starts. */
 static void activate(u32 i)
@@ -507,7 +502,7 @@ static void handle(const struct inputEvent &e)
 }
 
 void menuRun(const char *version, const struct menuHooks &hooks,
-	     bool pointer)
+	     bool pointer, const struct bootScan *first)
 {
 	m.hooks = &hooks;
 	m.version = version;
@@ -519,9 +514,13 @@ void menuRun(const char *version, const struct menuHooks &hooks,
 	inkInit(&m.dimSel, colorDim, colorSel);
 	inkInit(&m.titleButton, colorTitle, colorButton);
 
-	hooks.scan(m.scan);
+	if (first)
+		m.scan = *first;
+	else
+		hooks.scan(m.scan);
 	m.sel = 0;
 	layout();
+	menuSetNoticeSink(setNotice);
 	pointerShow(pointer);
 
 	u64 freq = readSysreg(Sysreg::cntfrqEl0);

@@ -6,6 +6,7 @@
 
 #include "xhci.h"
 
+#include "mmio.h"
 #include "printf.h"
 #include "sysreg.h"
 #include "types.h"
@@ -238,6 +239,7 @@ void Xhci::wr32(u32 off, u32 val)
 
 void Xhci::ringDoorbell(u32 slot, u32 target)
 {
+	dmaWmb(); /* the TRBs before the doorbell */
 	*(volatile u32 *)(uintptrT)(doorbell_ + slot * 4) = target;
 }
 
@@ -382,10 +384,11 @@ bool Xhci::resetPort(u32 port)
 bool Xhci::handleEvent()
 {
 	const struct trb *t = &eventRing[evIdx_];
-	u32 control = t->control;
+	u32 control = *(const volatile u32 *)&t->control;
 
 	if ((control & trbCycle) != (evCycle_ ? 1u : 0u))
 		return false;
+	dmaRmb(); /* the rest of the event after its cycle bit */
 
 	u32 status = t->status;
 	u32 type = (control >> trbTypeShift) & trbTypeMask;
@@ -595,6 +598,7 @@ u32 Xhci::controlOnce(u8 slot, const u8 setup[8], u8 *buf, u32 len,
 	r.push(0, 0, trbType(trbStatus) | trbIoc | (statusIn ? trbDir : 0));
 
 	ctrlDone_ = false;
+	dmaWmb(); /* the whole TD before its first cycle bit */
 	first->control ^= trbCycle;
 	ringDoorbell(slot, 1); /* DCI 1 = EP0 */
 
@@ -907,6 +911,7 @@ u32 Xhci::bulkTransfer(s32 ep, u8 *buf, u32 len, u32 ms, u32 *actual)
 	be.nTrb = n;
 	be.done = false;
 	be.actual = 0;
+	dmaWmb(); /* the whole TD before its first cycle bit */
 	first->control ^= trbCycle;
 	ringDoorbell(be.slot, be.dci);
 

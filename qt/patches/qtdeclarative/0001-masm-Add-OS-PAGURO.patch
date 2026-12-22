@@ -1,0 +1,24 @@
+masm: treat crab-boot's Paguro target (__paguro__) as OS(UNIX).
+
+--- a/src/3rdparty/masm/wtf/Platform.h
++++ b/src/3rdparty/masm/wtf/Platform.h
+@@ -449,6 +449,11 @@
+ /* OS(VXWORKS) - VXWORKS */
+ #if defined(__vxworks)
+ #define WTF_OS_VXWORKS 1
++#endif
++
++/* OS(PAGURO) - crab-boot's bare-metal target */
++#if defined(__paguro__)
++#define WTF_OS_PAGURO 1
+ #endif
+ 
+ #define WTF_OS_WIN ERROR "USE WINDOWS WITH OS NOT WIN"
+@@ -463,6 +468,7 @@
+     || OS(LINUX)            \
+     || OS(NETBSD)           \
+     || OS(OPENBSD)          \
++    || OS(PAGURO)           \
+     || OS(QNX)              \
+     || OS(RTEMS)            \
+     || OS(SOLARIS)          \

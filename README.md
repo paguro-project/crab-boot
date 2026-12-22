@@ -16,6 +16,8 @@ The end goal is to take over from iBoot, prepare the hardware and the device tre
 | M5        | Stage 2 loaded from storage                                                                           | —                                             |
 | M6        | Memory carve-out and loading the hosted XNU                                                           | —                                             |
 
+Booting Linux from the external USB drive (USB, keyboard and trackpad, boot menu, kernel loading) is tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md). An experimental build draws the whole boot in **Qt Quick / QML** (Qt 6.12, software rendering, statically linked): boot stages with progress, the menu, the kernel loading and a boot log; it boots Linux on the M1. See [`docs/QT.md`](docs/QT.md).
+
 ## Sources
 
 Any source with a compatible license may be used, with attribution: for example mainline Linux (device trees in `arch/arm64/boot/dts/apple/`, drivers, `Documentation/arch/arm64/booting.rst`), Apple's open-source code (XNU, APSL), the ARM Architecture Reference Manual, public specifications (NVMe, xHCI, USB, HID, FAT) and direct observation of the hardware.
@@ -46,11 +48,19 @@ python3 -I tests/qemu/run.py --image build-menu/crab-boot.bin --menu-test --boot
 cmake --build --preset deploy             # copies the image + install script to /Volumes/PaguroBoot
 ```
 
+To try the boot by hand in a QEMU window (keyboard and mouse after a click on the window, Ctrl-C in the terminal quits):
+
+```sh
+python3 -I tests/qemu/run.py --scenario menu --gui --interactive
+```
+
+The Qt / QML build has its own preset (`cmake --preset qt`, `cmake --build --preset qt` → `build-qtui/`, after `qt/build.sh all`), deploy target (`cmake --build build-qtui --target deploy`) and QEMU options (`--qt`); it draws everything in QML, without the built-in screens, and is built without C++ exceptions. See [`docs/QT.md`](docs/QT.md).
+
 The toolchain file (`cmake/toolchain-aarch64-none-elf.cmake`) uses Homebrew's clang and `llvm-objcopy` and calls `ld.lld` directly instead of going through the clang driver. The `compile_commands.json` generated in `build/` is picked up by clangd.
 
 After every build, `cmake/check-image.cmake` verifies that:
 
-- the only dynamic relocations are `R_AARCH64_RELATIVE`, the only kind `start.S` applies;
+- the only dynamic relocations are `R_AARCH64_RELATIVE`, plain (`.rela.dyn`) or packed (`.relr.dyn`, used by the Qt build), the only kinds `start.S` applies;
 - `_start` is at offset 0, the entry point given to `kmutil`;
 - the exception vectors are 2 KiB aligned;
 - the image size is a multiple of 16 KiB (iBoot panics otherwise).
@@ -66,15 +76,20 @@ See [`docs/INSTALL.md`](docs/INSTALL.md).
 3. `main.c` reads the framebuffer from `boot_args.Video` and shows the boot screen (logo, progress bar, status line). With `-v` in the boot arguments it brings up the text console instead and prints the state it received. Text is anti-aliased: fonts are rasterized at build time into glyph atlases (`tools/fontgen.swift`) and blended at runtime.
 4. Exceptions print ESR/ELR/FAR/SPSR, the registers and the ELR offset inside the image. Use `llvm-addr2line -e build/crab-boot.elf <offset>`.
 
-With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`. The console keeps a scrollback that the arrow keys (USB or internal keyboard) and a two-finger drag on the internal trackpad move through; to keep uncached framebuffer writes cheap it composes each cell in RAM, writes it with 64-bit stores, and redraws scrolling output in batches (at most every 30 ms). The console font size is `CRAB_CONSOLE_FONT_PX` (default 20 px: 176 x 59 cells on the 2560x1600 panel).
+With the MMU off, all memory is Device memory: the code is built with `-mstrict-align` and `-mgeneral-regs-only`. The Qt build turns the MMU on (identity map) while Qt runs and off again before starting the kernel; see "Memory and the MMU" in [`docs/QT.md`](docs/QT.md). The console keeps a scrollback that the arrow keys (USB or internal keyboard) and a two-finger drag on the internal trackpad move through; to keep uncached framebuffer writes cheap it composes each cell in RAM, writes it with 64-bit stores, and redraws scrolling output in batches (at most every 30 ms). The console font size is `CRAB_CONSOLE_FONT_PX` (default 20 px: 176 x 59 cells on the 2560x1600 panel).
 
 ## Layout
 
 ```
 CMakeLists.txt    build (targets crab-boot, qemu-test, deploy)
 cmake/            bare-metal toolchain, image checks, deploy script
-src/core/         entry, self-relocation, exception vectors, boot flow,
-                  boot_args, printf/string, linker script
+src/core/         entry, self-relocation, exception vectors, boot flow
+                  (main.cpp: boot stages, front ends, kernel start),
+                  boot_args, printf/string, linker scripts; boot modules:
+                  usbBus (xHCI bring-up, hubs), drive (external drive,
+                  kernel loading), inputs (keyboard, trackpad, mouse),
+                  verbose/diag (-v console), progress, bootLog (256 KiB
+                  log ring)
 src/mach/         Apple Silicon machine layer: ADT reader, framebuffer,
                   T8103 watchdogs, GPIO/pin controller
 src/console/      full-screen text console and anti-aliased text
@@ -90,6 +105,9 @@ src/drivers/      input stack: SIO mailbox, DART, SPI HID transport,
                   HID report decoding, trackpad, input events; xHCI host
                   (control, interrupt, bulk), USB mass storage (BOT/SCSI,
                   read-only)
+src/qt/           Qt build: runtime (MMU, heap, TLS), QPA plugin "paguro",
+                  QML front end (ui/*.qml) and its bridge to crab-boot
+qt/               Qt port: versions, patches, sysroot and Qt build script
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
 tests/qemu/       emulated test with a synthetic iBoot handoff
 tools/png2c.py    PNG to C array for the logo, and RLE with alpha for the

@@ -1,0 +1,17 @@
+corelib: build Qt Core without C++ exceptions on Paguro.
+
+--- a/src/corelib/CMakeLists.txt
++++ b/src/corelib/CMakeLists.txt
+@@ -406,6 +406,12 @@ qt_internal_add_module(Core
+     ELF_LINKER_DYNAMIC_LIST
+         QtCore.dynlist.in
+ )
++# crab-boot (Paguro) builds everything without C++ exceptions: Core's own
++# uses are QT_TRY/QT_CATCH, which compile without them, and QException
++# with QFuture (the "future" feature, off there).
++if(CMAKE_SYSTEM_NAME STREQUAL "Paguro")
++    qt_internal_set_exceptions_flags(Core FALSE)
++endif()
+ _qt_internal_setup_deploy_support()
+ 
+ add_dependencies(Core qmodule_pri)

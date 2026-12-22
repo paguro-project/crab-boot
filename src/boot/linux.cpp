@@ -152,7 +152,7 @@ static bool overlaps(u64 a, u64 as, u64 b, u64 bs)
 	return a < b + bs && b < a + as;
 }
 
-bool linuxLoad(const struct bootArgs *ba, u64 crabEnd,
+bool linuxLoad(const struct bootArgs *ba, u64 crabEnd, u64 loadEnd,
 	       const struct fatVolume &v, const struct blsEntry &e,
 	       struct linuxLayout &l, linuxStatusFn status, const char **err)
 {
@@ -224,7 +224,7 @@ bool linuxLoad(const struct bootArgs *ba, u64 crabEnd,
 	/* The raw dtb is read into the initrd's place first, then opened
 	 * into its own; the initrd comes after. */
 	u64 top = l.initrd + (inf.size > df.size ? inf.size : df.size);
-	if (top > l.ramEnd) {
+	if (top > l.ramEnd || (loadEnd && top > loadEnd)) {
 		*err = "kernel, device tree and initrd do not fit in RAM";
 		return false;
 	}

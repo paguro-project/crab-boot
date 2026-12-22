@@ -33,6 +33,10 @@ IMAGE_PA = 0x40200800  # 2 KiB aligned but not page aligned, on purpose
 FB_PA = 0x48000000
 FB_W, FB_H = 2560, 1600
 FB_STRIDE = FB_W * 4
+# Panel format: depth 30 = x2r10g10b10 in 32-bit words, as on Apple
+# Silicon panels; 32 (x8r8g8b8) when the window shows it through ramfb,
+# which has no 10-bit format.
+FB_DEPTH = 30
 VIRT_BASE = 0xFFFFFE0007000000
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -100,8 +104,7 @@ def fake_adt(with_xhci=False):
 # ---------------------------------------------------------- boot_args -----
 
 def boot_args(adt_kva, adt_len, cmdline, image_size):
-    # depth 30 = x2r10g10b10 in 32-bit words, as on Apple Silicon panels
-    video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, 30)
+    video = struct.pack("<6Q", FB_PA, 0, FB_STRIDE, FB_W, FB_H, FB_DEPTH)
     ba = struct.pack("<HH4x", 2, 2)
     # Like iBoot: top_of_kernel_data is above the image (on the M1 it also
     # covers the ADT and boot_args, placed right after it).
@@ -125,11 +128,14 @@ def write_png(path, raw, w, h, stride, scale_down=2):
         base = y * scale_down * stride
         for x in range(ow):
             (px,) = struct.unpack_from("<I", raw, base + x * scale_down * 4)
-            # Treat as x2r10g10b10 (all-ones white works for either format).
-            r = (px >> 20) & 0x3FF
-            g = (px >> 10) & 0x3FF
-            b = px & 0x3FF
-            line += bytes((r >> 2, g >> 2, b >> 2))
+            if FB_DEPTH == 30:
+                r = (px >> 20) & 0x3FF
+                g = (px >> 10) & 0x3FF
+                b = px & 0x3FF
+                line += bytes((r >> 2, g >> 2, b >> 2))
+            else:
+                line += bytes(((px >> 16) & 0xFF, (px >> 8) & 0xFF,
+                               px & 0xFF))
         rows.append(bytes(line))
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data
@@ -457,7 +463,12 @@ def boot_files(args, tmp):
             "/paguro/virt.dtb": dtb_data}
 
 
-def build_stub(tmp, bar_pa=None):
+# DRM fourcc of the panel format for ramfb: x8r8g8b8 ("XR24"), see
+# FB_DEPTH.
+RAMFB_FOURCC = 0x34325258
+
+
+def build_stub(tmp, bar_pa=None, ramfb=False):
     llvm = subprocess.run(["brew", "--prefix", "llvm"], capture_output=True,
                           text=True).stdout.strip()
     clang = os.path.join(llvm, "bin", "clang") if llvm else "clang"
@@ -468,6 +479,10 @@ def build_stub(tmp, bar_pa=None):
     defines = [f"-DBOOT_ARGS_PA={BOOT_ARGS_PA:#x}", f"-DIMAGE_PA={IMAGE_PA:#x}"]
     if bar_pa is not None:
         defines.append(f"-DXHCI_BAR_PA={bar_pa:#x}")
+    if ramfb:
+        defines += [f"-DRAMFB_PA={FB_PA:#x}", f"-DRAMFB_FOURCC={RAMFB_FOURCC:#x}",
+                    f"-DRAMFB_W={FB_W}", f"-DRAMFB_H={FB_H}",
+                    f"-DRAMFB_STRIDE={FB_STRIDE}"]
     subprocess.run([clang, "--target=aarch64-none-elf", "-c", *defines,
                     os.path.join(ROOT, "tests", "qemu", "stub.S"), "-o", obj],
                    check=True)
@@ -483,6 +498,14 @@ def main():
                     choices=("ok", "verbose", "fault", "usb", "menu"),
                     default="ok")
     ap.add_argument("--out")
+    ap.add_argument("--log-test", action="store_true",
+                    help="Qt image: L opens the boot log, Page Up scrolls "
+                         "it, Esc closes it; each step must change the "
+                         "panel")
+    ap.add_argument("--qt", action="store_true",
+                    help="Qt image (build-qtui): 16 KiB aligned load "
+                         "address, menu scenario, UART log on the serial "
+                         "port saved next to --out")
     ap.add_argument("--wait", type=float, default=4.0)
     ap.add_argument("--shots", default="",
                     help="comma-separated seconds from QEMU start for "
@@ -491,6 +514,13 @@ def main():
     ap.add_argument("--gui", action="store_true",
                     help="show the QEMU window instead of -display none "
                          "(for testing the usb keyboard)")
+    ap.add_argument("--ramfb", action="store_true",
+                    help="show the panel through QEMU's ramfb (on with "
+                         "--gui); the capture also saves QEMU's own "
+                         "screendump of it")
+    ap.add_argument("--args", default="",
+                    help="extra boot arguments, e.g. \"-v\" or "
+                         "\"crab-menu-demo\"")
     ap.add_argument("--interactive", action="store_true",
                     help="keep QEMU running until Ctrl-C instead of "
                          "capturing shots and quitting")
@@ -555,7 +585,17 @@ def main():
                     help="corrupt the primary GPT header (crab-boot must "
                          "fall back to the backup) or both copies")
     args = ap.parse_args()
-    if args.menu_test or args.swap_test or args.boot_test:
+    args.ramfb = args.ramfb or args.gui
+    global FB_DEPTH
+    if args.ramfb:
+        FB_DEPTH = 32
+    global IMAGE_PA
+    if args.qt:
+        # The Qt image maps its own sections with 16 KiB alignment.
+        IMAGE_PA = 0x40204000
+        if args.scenario == "ok":
+            args.scenario = "menu"
+    if args.menu_test or args.swap_test or args.boot_test or args.log_test:
         args.scenario = "menu"
     if args.mouse_test and args.scenario != "usb":
         args.scenario = "usb"
@@ -572,7 +612,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         serial_log = os.path.join(tmp, "serial.log")
         with_xhci = args.scenario in ("usb", "menu")
-        stub = build_stub(tmp, XHCI_BAR_PA if with_xhci else None)
+        stub = build_stub(tmp, XHCI_BAR_PA if with_xhci else None,
+                          ramfb=args.ramfb)
         adt = fake_adt(with_xhci)
         adt_kva = ADT_PA - RAM_BASE + VIRT_BASE
         if args.scenario == "fault":
@@ -591,6 +632,10 @@ def main():
                 cmdline = "debug=0x0 crab-boot-qemu"
                 if args.menu_test:
                     cmdline += " crab-menu-demo"
+            if args.qt:
+                cmdline += " crab-uart-qemu"
+            if args.args:
+                cmdline += " " + args.args
             f.write(boot_args(adt_kva, len(adt), cmdline, os.path.getsize(image)))
         adt_path = os.path.join(tmp, "adt.bin")
         with open(adt_path, "wb") as f:
@@ -603,14 +648,19 @@ def main():
             "qemu-system-aarch64",
             "-M", QEMU_MACHINE,
             "-cpu", "max", "-smp", "1", "-m", "1G",
-            "-display", "cocoa" if args.gui else "none",
-            "-serial", f"file:{serial_log}" if args.boot_test else "null",
+            "-display", "cocoa,zoom-to-fit=on" if args.gui else "none",
+            "-serial", (f"file:{serial_log}"
+                       if args.boot_test or args.qt or args.interactive
+                       else "null"),
             "-monitor", "stdio",
             "-device", f"loader,file={image},addr={IMAGE_PA:#x},force-raw=on",
             "-device", f"loader,file={ba_path},addr={BOOT_ARGS_PA:#x},force-raw=on",
             "-device", f"loader,file={adt_path},addr={ADT_PA:#x},force-raw=on",
             "-device", f"loader,file={stub},addr={STUB_PA:#x},cpu-num=0,force-raw=on",
         ]
+        if args.ramfb:
+            # The panel in the window: the stub points ramfb at it.
+            cmd += ["-device", "ramfb"]
         if with_xhci:
             # qemu-xhci on the virt PCIe root; the stub assigns its BAR0.
             usb_disk = os.path.join(tmp, "usb.bin")
@@ -654,6 +704,14 @@ def main():
                 p.wait()
             except KeyboardInterrupt:
                 p.terminate()
+                p.wait()
+            stem, _ = os.path.splitext(out_png)
+            if os.path.exists(serial_log):
+                with open(serial_log, "rb") as f:
+                    log = f.read()
+                with open(f"{stem}-serial.log", "wb") as f:
+                    f.write(log)
+                print(f"serial: {stem}-serial.log")
             return
         if args.mouse_test:
             stem, ext = os.path.splitext(out_png)
@@ -825,6 +883,51 @@ def main():
                          "come back")
             print("swap-test: OK")
             return
+        if args.log_test:
+            stem, ext = os.path.splitext(out_png)
+            time.sleep(args.boot_wait)
+            shots = []
+
+            def lmon(cmd, settle=1.0):
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+                time.sleep(settle)
+
+            def lshot(tag):
+                raw = os.path.join(tmp, f"log-{tag}.raw")
+                lmon(f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw}\"")
+                shots.append((tag, raw))
+
+            def lkey(k):
+                lmon(f"sendkey {k} {args.key_hold_ms}", 2.0)
+
+            lshot("menu")
+            lkey("l")
+            lshot("open")
+            lkey("pgup")
+            lshot("up")
+            lkey("esc")
+            lshot("closed")
+            lmon("quit", 0)
+            p.communicate(timeout=60)
+            frames = {}
+            for tag, raw in shots:
+                if os.path.exists(raw):
+                    with open(raw, "rb") as f:
+                        frames[tag] = f.read()
+                    png = f"{stem}-{tag}{ext}"
+                    write_png(png, frames[tag], FB_W, FB_H, FB_STRIDE)
+                    print(f"framebuffer: {png}")
+            if len(frames) != 4:
+                sys.exit("log-test: FAILED, missing captures")
+            if frames["open"] == frames["menu"]:
+                sys.exit("log-test: FAILED, L did not open the log")
+            if frames["up"] == frames["open"]:
+                sys.exit("log-test: FAILED, Page Up did not scroll")
+            if frames["closed"] == frames["up"]:
+                sys.exit("log-test: FAILED, Esc did not close the log")
+            print("log-test: OK")
+            return
         if args.menu_test:
             stem, ext = os.path.splitext(out_png)
             print(f"menu-test: waiting {args.boot_wait:.0f}s for the menu",
@@ -957,6 +1060,11 @@ def main():
             p.stdin.write(
                 f"pmemsave {FB_PA:#x} {FB_STRIDE * FB_H} \"{raw_path}\"\n")
             p.stdin.flush()
+        if args.ramfb:
+            stem, _ = os.path.splitext(out_png)
+            p.stdin.write(f"screendump \"{stem}-ramfb.ppm\"\n")
+            p.stdin.flush()
+            print(f"ramfb: {stem}-ramfb.ppm")
         p.stdin.write("info registers\nquit\n")
         p.stdin.flush()
         out, _ = p.communicate(timeout=60)
@@ -965,6 +1073,14 @@ def main():
         print("\n".join(pc + el))
 
         stem, ext = os.path.splitext(out_png)
+        if args.qt and os.path.exists(serial_log):
+            with open(serial_log, "rb") as f:
+                log = f.read()
+            with open(f"{stem}-serial.log", "wb") as f:
+                f.write(log)
+            print(f"serial: {stem}-serial.log")
+            for line in log.decode(errors="replace").splitlines()[-40:]:
+                print("  " + line.rstrip())
         saved = 0
         for i in range(len(shots)):
             raw_path = os.path.join(tmp, f"fb-{i}.raw")

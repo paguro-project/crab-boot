@@ -6,9 +6,19 @@
 
 cmake_minimum_required(VERSION 3.25)
 
+# Boot menu in QML on a statically linked Qt (docs/QT.md). Needs the Qt
+# built by qt/build.sh and its toolchain file (cmake --preset qt).
+option(CRAB_QT "Boot menu in Qt Quick / QML (experimental, docs/QT.md)" OFF)
+
 if(NOT CMAKE_TOOLCHAIN_FILE)
-    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-aarch64-none-elf.cmake)
+    if(CRAB_QT)
+        set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/qt/toolchain-paguro.cmake)
+    else()
+        set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-aarch64-none-elf.cmake)
+    endif()
 endif()
+# The Qt toolchain then leaves crab-boot's own flags alone.
+set(CRAB_QT_BARE ${CRAB_QT})
 
 project(crab-boot LANGUAGES C ASM CXX)
 
@@ -46,7 +56,17 @@ set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
 set(CRAB_LOGO ${CMAKE_CURRENT_SOURCE_DIR}/assets/paguro-logo.png CACHE FILEPATH
     "Boot screen logo (8-bit RGB/RGBA PNG)")
 
-set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/core/linker.ld)
+if(CRAB_QT)
+  set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/core/linker-qt.ld)
+  if(NOT CRAB_READELF)
+    find_program(CRAB_READELF llvm-readelf HINTS /opt/homebrew/opt/llvm/bin REQUIRED)
+  endif()
+  set(CRAB_QT_SOURCES src/qt/qtFrontend.cpp src/qt/runtime/qtRuntime.cpp
+      src/qt/runtime/trampoline.S)
+else()
+  set(CRAB_LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/src/core/linker.ld)
+  set(CRAB_QT_SOURCES)
+endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -132,10 +152,32 @@ foreach(spec IN LISTS CRAB_FACES)
   list(APPEND CRAB_FACE_SOURCES ${face_c})
 endforeach()
 
+# The built-in screens: console, boot screen, menu, verbose dump, and the
+# logo, icons and glyph atlases they draw. A Qt build draws everything in
+# QML (docs/QT.md) and leaves them out.
+if(CRAB_QT)
+  set(CRAB_UI_SOURCES)
+else()
+  set(CRAB_UI_SOURCES
+    src/console/console.cpp
+    src/console/text.cpp
+    src/ui/ui.cpp
+    src/ui/pointer.cpp
+    src/menu/menu.cpp
+    src/core/verbose.cpp
+    ${CRAB_LOGO_SRC}
+    ${CRAB_ICON_SOURCES}
+    ${CRAB_FACE_SOURCES}
+  )
+endif()
+
 # Size test for the boot object: appends N MiB of a known pattern that is
 # verified at boot (0 = off). See tools/mkpayload.py.
 set(CRAB_TEST_PAYLOAD_MB 0 CACHE STRING "Test payload size in MiB (0 = none)")
 set(CRAB_TEST_SOURCES)
+if(CRAB_TEST_PAYLOAD_MB GREATER 0 AND CRAB_QT)
+  message(FATAL_ERROR "CRAB_TEST_PAYLOAD_MB needs the built-in screens (CRAB_QT=OFF)")
+endif()
 if(CRAB_TEST_PAYLOAD_MB GREATER 0)
   set(CRAB_TEST_PAYLOAD_BIN ${CMAKE_BINARY_DIR}/generated/payload-${CRAB_TEST_PAYLOAD_MB}m.bin)
   add_custom_command(
@@ -173,6 +215,13 @@ add_executable(crab-boot
   # core: entry, relocation, boot flow, utilities
   src/core/start.S
   src/core/main.cpp
+  src/core/bootLog.cpp
+  src/core/diag.cpp
+  src/core/drive.cpp
+  src/core/inputs.cpp
+  src/core/notice.cpp
+  src/core/progress.cpp
+  src/core/usbBus.cpp
   src/core/printf.cpp
   src/core/string.cpp
   # mach: Apple Silicon machine layer
@@ -180,18 +229,12 @@ add_executable(crab-boot
   src/mach/fb.cpp
   src/mach/gpio.cpp
   src/mach/wdt.cpp
-  # console and boot screen
-  src/console/console.cpp
-  src/console/text.cpp
-  src/ui/ui.cpp
-  src/ui/pointer.cpp
   # storage: partition tables and file systems (read-only)
   src/storage/gpt.cpp
   src/storage/fat.cpp
   src/storage/bls.cpp
-  # menu: boot entry discovery and the boot menu
+  # menu: boot entry discovery
   src/menu/entries.cpp
-  src/menu/menu.cpp
   # dt: device tree fix-ups
   src/dt/dt.cpp
   src/dt/atc.cpp
@@ -212,12 +255,12 @@ add_executable(crab-boot
   src/drivers/usbStorage.cpp
   src/drivers/i2c.cpp
   src/drivers/hpm.cpp
-  # generated: logo, menu icons and font atlases
-  ${CRAB_LOGO_SRC}
-  ${CRAB_ICON_SOURCES}
-  ${CRAB_FACE_SOURCES}
+  # built-in screens (not in a Qt build)
+  ${CRAB_UI_SOURCES}
   # optional: size-test payload
   ${CRAB_TEST_SOURCES}
+  # optional: the Qt boot menu, crab-boot's side (src/qt)
+  ${CRAB_QT_SOURCES}
 )
 
 set_target_properties(crab-boot PROPERTIES
@@ -241,11 +284,14 @@ target_include_directories(crab-boot PRIVATE
   src/dt
   src/dt/libfdt
   src/drivers
+  src/qt
+  src/qt/runtime
 )
 target_compile_definitions(crab-boot PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:crabVersion="${CRAB_VERSION}">
   $<$<COMPILE_LANGUAGE:CXX>:crabVerbose=$<BOOL:${CRAB_VERBOSE}>>
   $<$<COMPILE_LANGUAGE:CXX>:crabTestPayloadMb=${CRAB_TEST_PAYLOAD_MB}>
+  $<$<COMPILE_LANGUAGE:CXX>:crabQt=$<BOOL:${CRAB_QT}>>
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 
@@ -264,7 +310,7 @@ target_compile_options(crab-boot PRIVATE $<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_
   -Wall -Wextra -Werror -Wno-unused-parameter
   -ffreestanding -fno-builtin -nostdinc -nostdlib
   -fno-stack-protector -fno-plt
-  -mcmodel=tiny
+  $<IF:$<BOOL:${CRAB_QT}>,-mcmodel=small,-mcmodel=tiny>
   -fno-unwind-tables -fno-asynchronous-unwind-tables
   -ffunction-sections -fdata-sections
 >)
@@ -277,11 +323,24 @@ target_compile_options(crab-boot PRIVATE $<$<COMPILE_LANGUAGE:CXX>:
 
 # Passed straight to ld.lld (see CMAKE_C_LINK_EXECUTABLE in the toolchain).
 # "SHELL:" keeps CMake from de-duplicating the repeated "-z".
+if(CRAB_QT)
+  # Through the clang driver (CMake's default rule with the Qt toolchain).
+  # Code generation of everything Qt-side: small code model, which needs
+  # a 4 KiB aligned load address (iBoot loads at 16 KiB, docs/QT.md).
+  add_subdirectory(src/qt)
+  target_link_libraries(crab-boot PRIVATE crab-ui)
+  target_link_options(crab-boot PRIVATE
+    -nostdlib "LINKER:-pie,--no-dynamic-linker,-z,text,-z,norelro"
+    "LINKER:--pack-dyn-relocs=relr,--build-id=none,--gc-sections"
+    "LINKER:-T,${CRAB_LINKER_SCRIPT}"
+  )
+else()
 target_link_options(crab-boot PRIVATE
   -nostdlib -pie --no-dynamic-linker "SHELL:-z text" "SHELL:-z norelro"
   --pack-dyn-relocs=none --build-id=none --gc-sections
   -T ${CRAB_LINKER_SCRIPT}
 )
+endif()
 
 # Raw image for kmutil. .bss and the stack live in .data (see linker.ld);
 # lld emits that section as NOBITS, so force its contents into the file.

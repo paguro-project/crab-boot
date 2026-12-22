@@ -5,7 +5,11 @@
  */
 
 #include "printf.h"
+
+#include "bootLog.h"
+#if !crabQt
 #include "console.h"
+#endif
 
 struct outbuf {
 	char *buf;
@@ -181,6 +185,10 @@ int snprintf(char *buf, sizeT size, const char *fmt, ...)
 	return n;
 }
 
+#if crabQt
+extern "C" void paguro_console_write(const char *s, unsigned long n);
+#endif
+
 int printf(const char *fmt, ...)
 {
 	char buf[512];
@@ -189,6 +197,13 @@ int printf(const char *fmt, ...)
 	__builtin_va_start(ap, fmt);
 	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
 	__builtin_va_end(ap);
+	u32 len = n < (int)sizeof(buf) ? (u32)n : sizeof(buf) - 1;
+#if crabQt
+	/* No console: the boot log, and the UART when one is set (qtRuntime). */
+	paguro_console_write(buf, len);
+#else
+	bootLogWrite(buf, len);
 	consoleWrite(buf);
+#endif
 	return n;
 }

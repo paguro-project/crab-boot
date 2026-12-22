@@ -24,7 +24,7 @@
 /*
  * reg = run-time address of sym, for symbols beyond the +/-1 MiB reach of
  * adr (the end of .bss and the stack: the console history and the logo
- * push them past it). The 64-bit distance from an inline literal is a
+ * push them past it; with Qt linked in, the code alone is larger). The 64-bit distance from an inline literal is a
  * PC-relative link-time constant (R_AARCH64_PREL64, no dynamic
  * relocation), so this works at any load address; adrp would assume a
  * 4 KiB aligned one. Clobbers tmp.
@@ -50,9 +50,9 @@ _start:
 	mov	x1, x19
 	bl	fbMark
 
-	/* Apply rAarch64Relative relocations (link base is 0). */
-	adr	x1, __rela_start
-	adr	x2, __rela_end
+	/* Apply rAarch64Relative relocations (link base is 0): .rela.dyn. */
+	farAddr	x1, x3, __rela_start
+	farAddr	x2, x3, __rela_end
 1:	cmp	x1, x2
 	b.hs	2f
 	ldp	x3, x4, [x1], #16		/* rOffset, rInfo */
@@ -64,6 +64,39 @@ _start:
 	str	x5, [x20, x3]
 	b	1b
 2:
+	/*
+	 * Then the packed ones (.relr.dyn, ELF gABI "RELR"): an even entry
+	 * is the offset of a word to relocate and sets the cursor just past
+	 * it; an odd one is a bitmap over the next 63 words from the cursor
+	 * (bit i+1 set: relocate cursor + 8i), after which the cursor moves
+	 * on by 63 words. Relocating adds the load base to the word, which
+	 * already holds the link-time address.
+	 */
+	farAddr	x1, x3, __relr_start
+	farAddr	x2, x3, __relr_end
+	mov	x6, #0				/* x6 = cursor (offset) */
+5:	cmp	x1, x2
+	b.hs	8f
+	ldr	x3, [x1], #8
+	tbnz	x3, #0, 6f
+	ldr	x4, [x20, x3]			/* address entry */
+	add	x4, x4, x20
+	str	x4, [x20, x3]
+	add	x6, x3, #8
+	b	5b
+6:	lsr	x3, x3, #1			/* bitmap entry */
+	mov	x7, x6
+7:	cbz	x3, 9f
+	tbz	x3, #0, 10f
+	ldr	x4, [x20, x7]
+	add	x4, x4, x20
+	str	x4, [x20, x7]
+10:	lsr	x3, x3, #1
+	add	x7, x7, #8
+	b	7b
+9:	add	x6, x6, #(63 * 8)
+	b	5b
+8:
 	mov	x0, #1				/* checkpoint 1: relocated */
 	mov	x1, x19
 	bl	fbMark
@@ -80,7 +113,7 @@ _start:
 	mov	sp, x1
 
 	/* Install exception vectors for the current EL. */
-	adr	x2, exceptionVectors
+	farAddr	x2, x3, exceptionVectors
 	mrs	x1, CurrentEL
 	ubfx	x1, x1, #2, #2
 	cmp	x1, #2

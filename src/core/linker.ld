@@ -47,6 +47,13 @@ SECTIONS
 	__rela_start = ADDR(.rela.dyn);
 	__rela_end = ADDR(.rela.dyn) + SIZEOF(.rela.dyn);
 
+	/* Packed relative relocations (--pack-dyn-relocs=relr), see start.S. */
+	.relr.dyn : ALIGN(8) {
+		*(.relr.dyn)
+	}
+	__relr_start = ADDR(.relr.dyn);
+	__relr_end = ADDR(.relr.dyn) + SIZEOF(.relr.dyn);
+
 	.data : ALIGN(16) {
 		*(.data .data.*)
 
