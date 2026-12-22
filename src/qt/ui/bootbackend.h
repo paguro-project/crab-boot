@@ -12,7 +12,8 @@
 /*
  * The boot as the QML screens see it (Main.qml), in three phases:
  * "boot" while crab-boot's stages run (BootScreen), "menu" (BootMenu),
- * "loading" while the chosen kernel is read (LoadingScreen). Drives the
+ * "loading" while the chosen kernel is read, macOS is chosen or the
+ * machine powers off (LoadingScreen). Drives the
  * stages and the loading through the host table (bridge.h); both block,
  * so a frame is put on the panel before each and on each progress
  * report.
@@ -82,6 +83,9 @@ public:
 
     Q_INVOKABLE void boot(int index);
     Q_INVOKABLE void rescan();
+    /* Powers the machine off; back in the menu with the reason if it
+     * cannot. */
+    Q_INVOKABLE void powerOff();
     Q_INVOKABLE void toggleLog() { setLogOpen(!mLogOpen); }
 
 signals:

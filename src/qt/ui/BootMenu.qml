@@ -15,7 +15,7 @@ FocusScope {
         if (i < 0 || i >= menu.count)
             return
         const e = menu.backend.entries[i]
-        if (e.kind === 2) {
+        if (e.kind === 2 && e.picker) {
             menu.localNotice = qsTr("macOS starts from Apple's startup picker: shut down, then press and hold the power button until Startup Options appear.")
             return
         }
@@ -129,6 +129,34 @@ FocusScope {
                 .arg(menu.backend.version).arg(menu.backend.qtVersion)
         color: "#5c6675"
         font.pixelSize: 13
+    }
+
+    // Power off, top right: no need to hold the power button.
+    Rectangle {
+        id: powerButton
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.margins: 24
+        width: 44
+        height: 44
+        radius: width / 2
+        color: powerArea.pressed ? "#7a2f2f" : powerArea.containsMouse ? "#5c2a2a" : "#2a3650"
+
+        Image {
+            anchors.centerIn: parent
+            width: 22
+            height: 22
+            sourceSize.width: 44
+            sourceSize.height: 44
+            source: "qrc:/paguro/icons/power.png"
+        }
+
+        MouseArea {
+            id: powerArea
+            anchors.fill: parent
+            hoverEnabled: true
+            onClicked: menu.backend.powerOff()
+        }
     }
 
     // The boot log, bottom right.

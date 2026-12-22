@@ -109,6 +109,9 @@ src/qt/           Qt build: runtime (MMU, heap, TLS), QPA plugin "paguro",
                   QML front end (ui/*.qml) and its bridge to crab-boot
 qt/               Qt port: versions, patches, sysroot and Qt build script
 tests/host/       host test of the DT fix-ups against the real t8103-j313 DTB
+                  (run.sh), of the NVRAM v3 planner (nvram_test.cpp) and of
+                  the GPT/APFS volume-group scan (apfs_test.cpp, on a disk
+                  image made with hdiutil/diskutil)
 tests/qemu/       emulated test with a synthetic iBoot handoff
 tools/png2c.py    PNG to C array for the logo, and RLE with alpha for the
                   menu icons (Python standard library only)

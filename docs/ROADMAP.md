@@ -27,7 +27,7 @@ reference with file:line citations):
 | R1  | Minimal xHCI host (U1–U2): core soft reset, host mode, HCE, port power/VBUS, port state polling, enumeration, descriptor dump                                                                     | QEMU: `qemu-xhci` + virtual keyboard; hardware: "port up at speed X" with any device plugged                                            |
 | R2  | USB storage: MSC bulk-only transport (UAS later), GPT parse, FAT32 read; locate the kernel and initrd on the SSD                                                                                  | QEMU: virtual disk; hardware: file list from the external SSD on the console                                                            |
 | R3  | Input: shared `hid.c` report decoder; USB HID keyboard/mouse (U3); internal SPI HID (P1–P3); `input.c` event ring                                                                                 | type on the built-in and on a USB keyboard; touchpad moves a cursor                                                                     |
-| R4  | Boot menu: list the kernels found on the scanned partitions and the macOS entry; arrows/Enter plus a mouse cursor. Listing only: no kernel is loaded, nothing is written (no NVRAM, no disk writes). Stages below | the menu on the M1 lists the kernels of the external SSD                                                                                 |
+| R4  | Boot menu: list the kernels found on the scanned partitions and the macOS entry; arrows/Enter plus a mouse cursor. Disks are only read; choosing macOS writes one NVRAM variable (E6). Stages below | the menu on the M1 lists the kernels of the external SSD                                                                                 |
 | R5  | Internal NVMe (PCIe + Apple ANS) and booting from the internal disk (M5); optional UAS and hubs                                                                                                   | —                                                                                                                                       |
 
 ## R4 stages
@@ -42,9 +42,17 @@ reference with file:line citations):
 | E4 | FAT12/16/32 read-only with long names; Boot Loader Specification type #1 entries (`/loader/entries/NAME.conf` on ESP/XBOOTLDR/basic data partitions: title, version, sort-key, linux, initrd, devicetree, options, architecture), kernel file checked; `Image*`/`vmlinuz*` in `/` and `/boot` when a partition has no entries; systemd-boot order; per-partition notice when nothing is found | done, j313 (kernel found through its BLS entry on the external drive) |
 | E5 | Start the selected kernel: Image (header checked), device tree and optional initrd read from its FAT partition straight to their place above topOfKernelData (USB reads in 4 MiB runs, progress in the menu); memory, reservation, /chosen bootargs/initrd and simple-framebuffer set in the device tree; `maxcpus=1 pd_ignore_unused clk_ignore_unused` added when missing; xHCI halted and reset; arm64 booting.rst entry | done, j313 (7.4.0-rc7 from the external drive) and in QEMU (`--boot-test`: mainline 7.4 to its busybox /init) |
 
-macOS is never started by crab-boot: the unmodified system only boots
-through Apple's chain, and crab-boot does not write the NVRAM to ask iBoot
-for it. Its entry points to Apple's startup picker instead.
+| E6 | macOS entries and power off: the internal SSD read through the ANS (RTKit, SART, NVMe admin and I/O queues, read-only, the coprocessor put back to sleep), its GPT and APFS containers listed by volume group (`storage/apfs`); choosing one writes the NVRAM's one-shot `alt-boot-volume` (`storage/nvram` plans an append in the active v3 bank, simulated and checked before `drivers/spiNor` programs it, read back after) and restarts through the SMC (`mach/power`); power-off button in the QML menu (SMC `MBSE` + PMU `boot_stage`/`shutdown_flag`, like Linux macsmc-reboot). `CRAB_NVRAM_WRITE=OFF` makes the write a logged dry run | done, j313 (b42: MacHD started once through `alt-boot-volume`, iBoot cleared it, `boot-volume` kept; power off through the SMC) |
+
+crab-boot cannot start macOS itself: the unmodified system only boots
+through Apple's chain. It asks iBoot for it the way asahi-bless `--next`
+does: `alt-boot-volume` is honoured on the next boot only, then
+`boot-volume` (this system) applies again. A write is made only when the
+active bank parses completely and `boot-volume` names a partition and a
+volume group the scan found (which proves the GUID text format); NOR
+flash is only programmed (bits cleared), never erased. When no internal
+macOS can be listed, the entry points to Apple's startup picker as
+before. Resetting the NVRAM from macOS Recovery undoes everything.
 
 ## Ordering rationale
 

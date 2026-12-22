@@ -28,7 +28,12 @@ static bool sioExpired(u64 startMs, u32 timeoutMs)
 
 bool sioInit(struct sioDev *s, const struct adt *adt)
 {
-	const struct adtNodeHdr *node = adtFindByName(adt, "sio");
+	return sioInitNode(s, adt, "sio");
+}
+
+bool sioInitNode(struct sioDev *s, const struct adt *adt, const char *name)
+{
+	const struct adtNodeHdr *node = adtFindByName(adt, name);
 
 	if (!node)
 		return false;
@@ -73,6 +78,12 @@ bool sioCpuStart(struct sioDev *s)
 	write32(s->cpuBase + sioCpuControl,
 		read32(s->cpuBase + sioCpuControl) | sioCpuStartBit);
 	return sioCpuRunning(s);
+}
+
+void sioCpuStop(struct sioDev *s)
+{
+	write32(s->cpuBase + sioCpuControl,
+		read32(s->cpuBase + sioCpuControl) & ~sioCpuStartBit);
 }
 
 void sioDumpState(const struct sioDev *s)

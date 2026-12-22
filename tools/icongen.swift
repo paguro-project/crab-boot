@@ -108,7 +108,23 @@ func laptop(_ c: CGContext) {
     c.restoreGState()
 }
 
+/* Power symbol (IEC 60417-5009): an open ring with a bar through its gap,
+ * white, for the power-off button. */
+func power(_ c: CGContext) {
+    c.setStrokeColor(rgb(0xffffff))
+    c.setLineWidth(26)
+    c.setLineCap(.round)
+    let gap: CGFloat = 0.30 * .pi
+    c.addArc(center: CGPoint(x: 128, y: 120), radius: 84,
+             startAngle: .pi / 2 + gap, endAngle: .pi / 2 - gap, clockwise: false)
+    c.strokePath()
+    c.move(to: CGPoint(x: 128, y: 128))
+    c.addLine(to: CGPoint(x: 128, y: 226))
+    c.strokePath()
+}
+
 let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "."
 draw(outDir + "/linux.png", penguin)
 draw(outDir + "/macos.png", laptop)
-print("icongen: wrote \(outDir)/linux.png and \(outDir)/macos.png")
+draw(outDir + "/power.png", power)
+print("icongen: wrote linux.png, macos.png and power.png in \(outDir)")

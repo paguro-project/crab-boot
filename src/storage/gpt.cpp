@@ -6,6 +6,9 @@
 
 #include "gpt.h"
 
+#include "crc32.h"
+#include "string.h"
+
 constexpr u64 gptSignature = 0x5452415020494645ull; /* "EFI PART" */
 constexpr u32 maxEntryBytes = 128 * 128; /* the usual array: 16 KiB */
 
@@ -28,17 +31,10 @@ static u64 le64(const u8 *p)
 	return le32(p) | ((u64)le32(p + 4) << 32);
 }
 
-/* CRC-32 as UEFI uses it (IEEE 802.3, reflected, init and final xor
- * 0xffffffff), bit by bit: the tables are a few KiB at most. */
+/* CRC-32 as UEFI uses it (crc32.h). */
 static u32 crc32(const u8 *p, u32 len)
 {
-	u32 c = 0xffffffff;
-	for (u32 i = 0; i < len; i++) {
-		c ^= p[i];
-		for (u32 k = 0; k < 8; k++)
-			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
-	}
-	return ~c;
+	return crc32Ieee(p, len);
 }
 
 /* GUIDs in their on-disk byte order: the first three fields are
@@ -64,6 +60,11 @@ static const struct typeGuid typeGuids[] = {
 			       0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac } },
 	{ GptType::appleBoot, { 0x74, 0x6f, 0x6f, 0x42, 0x00, 0x00, 0xaa, 0x11,
 				0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac } },
+	{ GptType::appleIsc, { 0x61, 0x69, 0x64, 0x69, 0x00, 0x67, 0xaa, 0x11,
+			       0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac } },
+	{ GptType::appleRecovery, { 0x72, 0x76, 0x63, 0x52, 0x00, 0x79, 0xaa,
+				    0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43,
+				    0xec, 0xac } },
 };
 
 static GptType classify(const u8 *g)
@@ -135,6 +136,7 @@ static GptStatus readAt(gptReadFn read, void *ctx, u32 bs, u64 blocks,
 		p.type = classify(e);
 		p.firstLba = le64(e + 32);
 		p.lastLba = le64(e + 40);
+		memcpy(p.guid, e + 16, sizeof(p.guid));
 		u32 k = 0;
 		for (; k < 36; k++) {
 			u16 c = le16(e + 56 + 2 * k);
@@ -190,6 +192,8 @@ const char *gptTypeName(GptType t)
 	case GptType::apfs: return "APFS";
 	case GptType::appleHfs: return "HFS+";
 	case GptType::appleBoot: return "Apple boot";
+	case GptType::appleIsc: return "iBoot system container";
+	case GptType::appleRecovery: return "Apple recovery";
 	default: return "unknown";
 	}
 }

@@ -24,12 +24,15 @@ enum class GptType : u8 {
 	apfs,        /* 7C3457EF-0000-11AA-AA11-00306543ECAC */
 	appleHfs,    /* 48465300-0000-11AA-AA11-00306543ECAC */
 	appleBoot,   /* 426F6F74-0000-11AA-AA11-00306543ECAC */
+	appleIsc,    /* 69646961-6700-11AA-AA11-00306543ECAC (iSCPreboot) */
+	appleRecovery, /* 52637672-7900-11AA-AA11-00306543ECAC */
 };
 
 struct gptPart {
 	u32 index; /* 1-based entry number, as partition tools show it */
 	GptType type;
 	u64 firstLba, lastLba;
+	u8 guid[16];   /* unique partition GUID, on-disk byte order */
 	char name[37]; /* UTF-16 name, non-ASCII as '?' */
 };
 

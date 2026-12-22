@@ -170,6 +170,15 @@ it is ≈ 20. Destination buffers for the kernel go where M1 places the kernel
 | S4 | FAT32 reader, load files to their destinations | Sizes and checksums on screen |
 | S5 | Hand-off to Linux (M1 plan) | Linux boot log |
 
+S1–S3 are implemented read-only for the macOS entries (`drivers/ans`,
+`drivers/rtkit`, `drivers/sart`, ROADMAP E6): the ANS is woken or booted
+through RTKit, one SART entry allows a 1 MiB pool above the image (queues,
+a bounce block, the firmware's buffers), namespace 1 is read a block at a
+time, and `ansClose` deletes the I/O queues, shuts the controller down,
+puts the coprocessor to sleep and stops its CPU, so Linux's driver can
+soft-reset it. The boot log shows what iBoot left (CPU running or not,
+`BOOT_STATUS`, `CC`, `CSTS`), which answers questions 1 and 2 below.
+
 QEMU cannot model ANS. The FAT32 and GPT code can be tested under QEMU with
 a synthetic disk image in RAM (`tests/qemu`).
 

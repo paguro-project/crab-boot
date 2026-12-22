@@ -97,9 +97,16 @@ bool spimcInit(struct spimc *spi, const struct adt *adt)
 	if (!base)
 		return false;
 
+	spimcInitBase(spi, base, spihidClkdiv);
+	return true;
+}
+
+void spimcInitBase(struct spimc *spi, u64 base, u32 clkdiv)
+{
 	spi->base = base;
 	spi->csDelayUs = 0;
 	spi->csLow = false;
+	spi->clkdiv = clkdiv;
 
 	/* Idle state as the mainline driver leaves it, but in polled mode. */
 	write32(base + spimcPin, spimcPinCs); /* CS high */
@@ -114,7 +121,6 @@ bool spimcInit(struct spimc *spi, const struct adt *adt)
 	write32(base + spimcIeXfer, 0);
 	write32(base + spimcDelayPre, 0);
 	write32(base + spimcDelayPost, 0);
-	return true;
 }
 
 /* Pushes as many TX bytes as the FIFO takes (8-bit words).
@@ -189,7 +195,7 @@ bool spimcXfer(struct spimc *spi, const u8 *tx, u8 *rx, u32 len,
 	}
 	spi->csLow = false;
 	write32(spi->base + spimcCfg, modeBits);
-	write32(spi->base + spimcClkdiv, spihidClkdiv & spimcClkdivMask);
+	write32(spi->base + spimcClkdiv, spi->clkdiv & spimcClkdivMask);
 	write32(spi->base + spimcShiftcfg,
 		(read32(spi->base + spimcShiftcfg) &
 		 ~(spimcShiftcfgBitsMask << spimcShiftcfgBitsShift)) |

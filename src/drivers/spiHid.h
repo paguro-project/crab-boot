@@ -45,11 +45,13 @@ class SpiHidReasm {
 	u8 buf[spihidReportMax] = {};
 };
 
-/* The spimc controller that is the parent of the "hid-transport" node. */
+/* A spimc controller: the parent of the "hid-transport" node, or spi1
+ * (the NOR flash, spiNor.h). */
 struct spimc {
 	u64 base;
 	u32 csDelayUs; /* CS asserted to first clock, see spimcXfer */
 	bool csLow;    /* CS left asserted by a keepCs transfer */
+	u32 clkdiv;    /* CLKDIV: freq = input clock / (clkdiv + 1) */
 };
 
 /*
@@ -58,6 +60,9 @@ struct spimc {
  * node is absent.
  */
 bool spimcInit(struct spimc *spi, const struct adt *adt);
+
+/* The same idle state for the controller at `base`. */
+void spimcInitBase(struct spimc *spi, u64 base, u32 clkdiv);
 
 /*
  * One full-duplex transfer of `len` bytes (tx may be nullptr for a dummy

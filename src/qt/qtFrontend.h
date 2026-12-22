@@ -20,8 +20,14 @@ struct qtFrontendHooks {
 	/* Reads kernel `ref` (bootEntry::ref) into RAM; false after
 	 * saying why with menuNotice. */
 	bool (*load)(u32 ref);
-	/* Starts the loaded kernel; does not return. */
+	/* Asks iBoot to start macOS install `ref` on the next boot; false
+	 * after saying why with menuNotice. */
+	bool (*macos)(u32 ref);
+	/* Starts the loaded kernel, or restarts into the chosen macOS;
+	 * does not return. */
 	void (*start)(void);
+	/* Powers the machine off; returns only when it cannot: why. */
+	const char *(*powerOff)(void);
 };
 
 /*
