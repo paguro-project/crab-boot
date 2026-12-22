@@ -12,7 +12,19 @@
     one of them does not end up in `.config`.
 - **BusyBox** from the release tarball in `versions` (sha256 checked),
   configured by `busybox.config` (static, banner "(Paguro)"), as the
-  initramfs built into `Image`, with `init`.
+  initramfs built into `Image`, with `init`. `init` mounts the pseudo
+  filesystems, prints the banner and hands PID 1 over to BusyBox init,
+  which keeps a shell on the console and carries out `reboot`,
+  `poweroff`, `halt` and Ctrl-Alt-Del.
+
+## Reboot and power-off
+
+Linux restarts and powers off the Mac through the SMC
+(`POWER_RESET_MACSMC`), with the watchdog (`APPLE_WATCHDOG`) as the
+fallback restart. For power-off to stay off, the SMC driver sets the
+shutdown flag in the PMU (nvmem on SPMI); it also writes the PMU boot
+stage and clears the boot error and panic counts, as macOS does. These
+are PMU registers, not the NVRAM flash, which stays disabled.
 
 Artifacts go to `build/kernel/`, and the EFI partition content goes to
 `build/kernel/esp/`. Install it with

@@ -29,7 +29,15 @@ done
 echo "=============================================="
 echo
 
-while true; do
-    setsid cttyhack sh
-    sleep 1
-done
+# BusyBox reboot, poweroff and halt (without -f) only signal PID 1
+# (SIGTERM, SIGUSR2, SIGUSR1), and a shell as PID 1 ignores them. So
+# BusyBox init takes over as PID 1: it keeps a shell on the console and,
+# on those signals or Ctrl-Alt-Del, runs the shutdown entries, stops
+# every process, syncs and makes the reboot(2) call.
+mkdir -p /etc
+cat > /etc/inittab <<'EOF'
+::respawn:-/bin/cttyhack /bin/sh
+::ctrlaltdel:/bin/reboot
+::shutdown:/bin/umount -a -r
+EOF
+exec /bin/busybox init
