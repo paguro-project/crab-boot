@@ -54,6 +54,7 @@ qt_add_resources(crab-ui crab-assets
     ${PROJECT_SOURCE_DIR}/assets/paguro-logo.png
     ${PROJECT_SOURCE_DIR}/assets/icons/linux.png
     ${PROJECT_SOURCE_DIR}/assets/icons/macos.png
+    ${PROJECT_SOURCE_DIR}/assets/icons/power.png
 )
 
 # Fonts, under :/paguro/fonts. Cut down to the characters the screens and

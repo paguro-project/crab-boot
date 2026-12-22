@@ -401,6 +401,13 @@ static void activate(u32 i)
 		return;
 	const struct bootEntry &e = m.scan.entries[i];
 	char l1[160];
+	if (e.kind == EntryKind::macos && e.ref != macosPicker &&
+	    m.hooks->bootMacos) {
+		snprintf(l1, sizeof(l1), "Starting %s...", e.title);
+		setNotice(false, l1, "Restarting into macOS.");
+		m.hooks->bootMacos(e.ref);
+		return;
+	}
 	if (e.kind == EntryKind::macos) {
 		setNotice(true,
 			  "macOS starts from Apple's startup picker:",

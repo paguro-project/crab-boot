@@ -384,3 +384,25 @@ u64 adtRegPa(const struct adt *adt, const struct adtNodeHdr *node,
 	}
 	return addr;
 }
+
+bool adtRegRaw(const struct adt *adt, const struct adtNodeHdr *node,
+	       const struct adtNodeHdr *parent, u32 index, u64 *addr,
+	       u64 *size)
+{
+	const struct adtProp *reg = adtGetProp(adt, node, "reg");
+	u32 aCells = propU32(adt, parent, "#address-cells", 2);
+	u32 sCells = propU32(adt, parent, "#size-cells", 2);
+	u32 entry = aCells + sCells;
+
+	if (!reg || aCells > 2 || sCells > 2 ||
+	    reg->length < (index + 1) * entry * 4)
+		return false;
+	u64 a = 0, s = 0;
+	for (u32 i = aCells; i-- > 0;)
+		a = (a << 32) | regCellLe(reg, index * entry + i);
+	for (u32 i = sCells; i-- > 0;)
+		s = (s << 32) | regCellLe(reg, index * entry + aCells + i);
+	*addr = a;
+	*size = s;
+	return true;
+}

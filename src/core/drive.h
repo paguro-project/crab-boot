@@ -26,6 +26,12 @@ bool driveReady(void);
  * for the menu scan; false when there is no drive. */
 bool driveView(struct driveView &out);
 u32 driveKernelCount(void);
+
+/* Raw block access for the APFS scan (macos.h): the reader, its context,
+ * the block size and the partition table; false without a drive or a
+ * valid table. */
+bool driveBlocks(gptReadFn *read, void **ctx, u32 *blockSize,
+		 const struct gptTable **table);
 const char *driveKernelTitle(u32 ref);
 
 /*

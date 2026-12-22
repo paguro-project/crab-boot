@@ -16,13 +16,16 @@
 #include "adt.h"
 #include "bootArgs.h"
 #include "bootStep.h"
+#include "crumb.h"
 #include "diag.h"
 #include "drive.h"
 #include "entries.h"
 #include "fb.h"
 #include "inputs.h"
 #include "linux.h"
+#include "macos.h"
 #include "notice.h"
+#include "power.h"
 #include "printf.h"
 #include "progress.h"
 #include "string.h"
@@ -45,7 +48,7 @@
  * between uncommitted iterations, the tag does. Lets a photo of the panel
  * identify the running image (b17 = i2c + CD3217 USB-C controller woken
  * to S0 before the USB bring-up). */
-static constexpr const char *crabBuildTag = "b38";
+static constexpr const char *crabBuildTag = "b42";
 
 /* iBoot does not tell the size of cmdline (see bootArgs.h): stop here. */
 constexpr u32 cmdlineScanMax = 256;
@@ -94,9 +97,58 @@ static void menuScan(struct bootScan &out)
 	struct driveView view;
 	usbBusRescan();
 	bool drive = driveView(view);
+	/* The internal SSD and the NVRAM are read once: R only looks at
+	 * the external drive again. */
+	struct macosView mac = {};
+	if (!gMenuDemo) {
+		macosScan(gBootArgs);
+		for (u32 i = 0; i < macosCount() && i < 4; i++)
+			mac.names[mac.count++] = macosGet(i)->name;
+		mac.note = macosNote();
+	}
 	bootScanRun(out, gMenuDemo, drive ? &view : nullptr, usbBusReason(),
-		    usbBusTree());
+		    usbBusTree(), &mac);
 }
+
+/* ---- macOS and power ------------------------------------------------ */
+
+static bool gMacosPending; /* alt-boot-volume written: restart */
+
+/* Asks iBoot to start macOS install `ref` once; false after saying why
+ * with menuNotice. */
+static bool macosChoose(u32 ref)
+{
+	const struct macosTarget *t = macosGet(ref);
+	if (!t) {
+		menuNotice(true, "This macOS entry is not available.", "");
+		return false;
+	}
+	if (const char *why = macosBootNext(ref)) {
+		menuNotice(true, "macOS cannot be chosen from here.", why);
+		return false;
+	}
+	char l1[96];
+	snprintf(l1, sizeof(l1), "Restarting into %s", t->name);
+	menuNotice(false, l1, "This choice lasts one boot.");
+	gMacosPending = true;
+	return true;
+}
+
+[[noreturn]] static void restartNow(void)
+{
+	usbBusShutdown();
+	const char *why = powerRestart(gBootArgs);
+	printf("power: restart failed: %s\n", why ? why : "?");
+	halt();
+}
+
+#if crabQt
+/* Null never comes back: the machine is off. */
+static const char *systemPowerOff(void)
+{
+	return powerOff(gBootArgs);
+}
+#endif
 
 /* ---- starting a kernel -------------------------------------------- */
 
@@ -218,11 +270,14 @@ static void logHeader(const struct bootArgs *ba, const struct wdtState *wdt)
 #if crabQt
 static void qtStart(void)
 {
+	if (gMacosPending)
+		restartNow();
 	kernelStart();
 }
 
 static const struct qtFrontendHooks gQtHooks = {
-	inputsPump, menuScan, inputsPointer, kernelLoad, qtStart,
+	inputsPump,  menuScan, inputsPointer,  kernelLoad,
+	macosChoose, qtStart,  systemPowerOff,
 };
 
 /* Nothing can be drawn without Qt: the panel turns red, the boot log and
@@ -267,8 +322,14 @@ static void menuBoot(u32 ref)
 		kernelStart();
 }
 
-static const struct menuHooks gMenuHooks = { inputsPump, menuScan,
-					     menuBoot };
+static void menuMacos(u32 ref)
+{
+	if (macosChoose(ref) && gMacosPending)
+		restartNow();
+}
+
+static const struct menuHooks gMenuHooks = { inputsPump, menuScan, menuBoot,
+					     menuMacos };
 
 /* Verbose console, Tab: the stages ran there; scan and open the menu. */
 static void openMenu(const struct bootArgs *ba)
@@ -368,6 +429,20 @@ static const char *const excNames[] = {
 	"SError (lower A32)",
 };
 
+volatile u32 gCrumb;
+
+#if crabQt
+/* `bits` squares of 24 px in a row at y: white for 1, grey for 0. */
+static void drawBits(u32 y, u32 v, u32 bits)
+{
+	for (u32 i = 0; i < bits; i++) {
+		bool one = (v >> (bits - 1 - i)) & 1;
+		fbFill(40 + i * 32, y, 24, 24,
+		       fbColor(one ? 0xffffff : 0x606060));
+	}
+}
+#endif
+
 extern "C" void crabException(u64 type, struct excFrame *f)
 {
 	u64 esr, elr, far, spsr;
@@ -387,9 +462,16 @@ extern "C" void crabException(u64 type, struct excFrame *f)
 #if crabQt
 	/* No text on the panel without Qt: it turns red, the report goes
 	 * to the boot log and the UART. */
-	if (fbReady())
+	if (fbReady()) {
 		fbFill(0, 0, fbWidth(), fbHeight(), fbColor(colorPanicBg));
+		/* Row 1: the step (crumb.h); row 2: the exception class; row
+		 * 3: the vector (sync 0/4, SError 3/7). */
+		drawBits(40, gCrumb, 8);
+		drawBits(80, (u32)((esr >> 26) & 0x3f), 6);
+		drawBits(120, (u32)type, 4);
+	}
 	printf("crab-boot %s\n", gVersion);
+	printf("step %u\n", gCrumb);
 #else
 	/* From the boot screen, switch to a full-screen text report. */
 	if (!consoleReady() && fbReady()) {

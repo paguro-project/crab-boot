@@ -13,6 +13,9 @@ struct menuHooks {
 	/* Starts kernel `ref` (bootEntry::ref). Returns only on failure,
 	 * after saying why with menuNotice. */
 	void (*boot)(u32 ref);
+	/* Asks iBoot to start macOS install `ref` and restarts. Returns
+	 * only on failure, after saying why with menuNotice. */
+	void (*bootMacos)(u32 ref);
 };
 
 /* menuNotice (notice.h): while menuRun runs, the notice area under the

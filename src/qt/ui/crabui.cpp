@@ -143,6 +143,7 @@ void BootBackend::refresh()
             { QStringLiteral("kind"), int(e.kind) },
             { QStringLiteral("title"), QString::fromUtf8(e.title) },
             { QStringLiteral("detail"), QString::fromUtf8(e.detail) },
+            { QStringLiteral("picker"), bool(e.flags & crabQtEntryPicker) },
         });
     }
     mNotice = QString::fromUtf8(mHost->notice());
@@ -204,6 +205,29 @@ void BootBackend::boot(int index)
     }
     mBootError = mLoadNotice;
     mBootErrorDetail = mLoadNoticeDetail;
+    emit bootErrorChanged();
+    openMenu();
+}
+
+void BootBackend::powerOff()
+{
+    if (mPhase != QLatin1String("menu"))
+        return;
+    mLoadTitle.clear();
+    mLoadDetail.clear();
+    mLoadNotice = QStringLiteral("Shutting down");
+    mLoadNoticeDetail.clear();
+    mLoadProgress = -1;
+    emit loadChanged();
+    setPhase(QStringLiteral("loading"));
+    qPaguroSetInputEnabled(false);
+    qPaguroShowPointer(false);
+    present();
+
+    /* Returns only when the machine stays on. */
+    const char *why = mHost->powerOff();
+    mBootError = QStringLiteral("The Mac could not be shut down.");
+    mBootErrorDetail = QString::fromUtf8(why ? why : "");
     emit bootErrorChanged();
     openMenu();
 }

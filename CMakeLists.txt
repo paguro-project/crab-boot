@@ -50,6 +50,9 @@ if(NOT CRAB_VERSION)
 endif()
 
 option(CRAB_VERBOSE "Always show the text dump instead of the boot screen" OFF)
+# Choosing a macOS entry writes the NVRAM's one-shot alt-boot-volume
+# (src/core/macos.h). OFF: a dry run, the planned write is only logged.
+option(CRAB_NVRAM_WRITE "Write alt-boot-volume when macOS is chosen" ON)
 
 # Boot screen background (0xRRGGBB): the logo is blended over it at build time.
 set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
@@ -217,7 +220,9 @@ add_executable(crab-boot
   src/core/main.cpp
   src/core/bootLog.cpp
   src/core/diag.cpp
+  src/core/crc32.cpp
   src/core/drive.cpp
+  src/core/macos.cpp
   src/core/inputs.cpp
   src/core/notice.cpp
   src/core/progress.cpp
@@ -228,9 +233,12 @@ add_executable(crab-boot
   src/mach/adt.cpp
   src/mach/fb.cpp
   src/mach/gpio.cpp
+  src/mach/power.cpp
   src/mach/wdt.cpp
   # storage: partition tables and file systems (read-only)
+  src/storage/apfs.cpp
   src/storage/gpt.cpp
+  src/storage/nvram.cpp
   src/storage/fat.cpp
   src/storage/bls.cpp
   # menu: boot entry discovery
@@ -241,7 +249,13 @@ add_executable(crab-boot
   src/boot/linux.cpp
   ${CRAB_LIBFDT_SOURCES}
   # drivers: internal input stack (SPI HID over SIO)
+  src/drivers/ans.cpp
   src/drivers/dart.cpp
+  src/drivers/rtkit.cpp
+  src/drivers/sart.cpp
+  src/drivers/smc.cpp
+  src/drivers/spiNor.cpp
+  src/drivers/spmi.cpp
   src/drivers/sio.cpp
   src/drivers/pmgr.cpp
   src/drivers/spiHid.cpp
@@ -292,6 +306,7 @@ target_compile_definitions(crab-boot PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:crabVerbose=$<BOOL:${CRAB_VERBOSE}>>
   $<$<COMPILE_LANGUAGE:CXX>:crabTestPayloadMb=${CRAB_TEST_PAYLOAD_MB}>
   $<$<COMPILE_LANGUAGE:CXX>:crabQt=$<BOOL:${CRAB_QT}>>
+  $<$<COMPILE_LANGUAGE:CXX>:CRAB_NVRAM_WRITE=$<BOOL:${CRAB_NVRAM_WRITE}>>
   $<$<COMPILE_LANGUAGE:ASM>:__ASSEMBLY__>
 )
 

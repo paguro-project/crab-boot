@@ -20,3 +20,9 @@ struct wdtState {
 void wdtDisable(struct wdtState *before);
 void wdtPrint(const struct wdtState *before);
 
+/*
+ * Restarts the machine through WD1, which "triggers a normal machine
+ * reset" (WD0 resets into recovery mode), as drivers/watchdog/apple_wdt.c
+ * apple_wdt_restart does. Does not return.
+ */
+[[noreturn]] void wdtRestart(void);

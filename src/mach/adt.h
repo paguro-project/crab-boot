@@ -81,3 +81,12 @@ const struct adtNodeHdr *adtParent(const struct adt *adt,
  */
 u64 adtRegPa(const struct adt *adt, const struct adtNodeHdr *node,
 	     const struct adtNodeHdr *parent, u32 index);
+/*
+ * reg entry `index` of `node` as stored, without the `ranges`
+ * translation: the address (parent's #address-cells, default 2) and the
+ * size (its #size-cells, default 2). False when the entry is missing.
+ * For nodes whose reg is an offset inside a device (a flash partition).
+ */
+bool adtRegRaw(const struct adt *adt, const struct adtNodeHdr *node,
+	       const struct adtNodeHdr *parent, u32 index, u64 *addr,
+	       u64 *size);

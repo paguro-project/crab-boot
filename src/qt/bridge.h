@@ -36,11 +36,13 @@ struct crabQtEvent {
 };
 
 /* One boot menu entry (entries.h). */
+#define crabQtEntryPicker 0x01 /* macOS: only explains Apple's picker */
 struct crabQtEntry {
 	crabU8 kind; /* 1 kernel, 2 macOS */
 	crabU32 ref;
 	const char *title;
 	const char *detail;
+	crabU8 flags; /* crabQtEntryPicker */
 };
 
 /* What crab-boot offers the Qt side. All calls run crab-boot code. */
@@ -82,6 +84,10 @@ struct crabQtHost {
 	 * crab-boot starts it. */
 	bool (*load)(crabU32 index);
 
+	/* Powers the machine off (SMC and PMU, like Linux). Returns only
+	 * when it cannot: why. */
+	const char *(*powerOff)(void);
+
 	/* The boot log (bootLog.h): open it from the start ("-v"). */
 	bool showLog;
 	/* Copies up to `size` bytes of the log from position *from (moved to
@@ -105,8 +111,9 @@ void crabQtNotice(bool warn, const char *l1, const char *l2);
 /*
  * The QML user interface: the boot stages with their progress, then the
  * menu. Returns the index of the entry whose kernel is loaded and ready
- * to start, or -1 when the QML could not start (before any stage ran;
- * the reason is in the boot log). A failed stage stays on screen.
+ * to start (or whose macOS is chosen: crab-boot restarts), or -1 when
+ * the QML could not start (before any stage ran; the reason is in the
+ * boot log). A failed stage stays on screen.
  */
 crabS32 crabQtRun(const struct crabQtHost *host);
 

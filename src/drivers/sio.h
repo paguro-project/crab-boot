@@ -34,6 +34,12 @@ struct sioDev {
 /* Fills `s` from the "sio" ADT node; false when absent or reg-less. */
 bool sioInit(struct sioDev *s, const struct adt *adt);
 
+/*
+ * The same mailbox layout on any ASC coprocessor ("smc", "ans"): fills
+ * `s` from reg[0] of the ADT node named `name`.
+ */
+bool sioInitNode(struct sioDev *s, const struct adt *adt, const char *name);
+
 /* Builds an RTKit management message: endpoint in msg1, type in msg0
  * bits 59:52, payload in the bits below. */
 struct sioMsg sioMgmtMsg(u8 ep, u8 type, u64 payload);
@@ -51,6 +57,9 @@ bool sioCpuRunning(const struct sioDev *s);
  * mailbox handshake in hidStart times out and says so.
  */
 bool sioCpuStart(struct sioDev *s);
+
+/* Clears the START bit: the coprocessor stops fetching instructions. */
+void sioCpuStop(struct sioDev *s);
 
 /* Prints the CPU control and both mailbox control registers. */
 void sioDumpState(const struct sioDev *s);

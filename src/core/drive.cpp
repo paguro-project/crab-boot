@@ -192,6 +192,18 @@ bool driveView(struct driveView &out)
 	return true;
 }
 
+bool driveBlocks(gptReadFn *read, void **ctx, u32 *blockSize,
+		 const struct gptTable **table)
+{
+	if (!gDrive.ready() || gGptStatus != GptStatus::ok)
+		return false;
+	*read = driveRead;
+	*ctx = &gDrive;
+	*blockSize = gDrive.info().blockSize;
+	*table = &gGpt;
+	return true;
+}
+
 u32 driveKernelCount(void)
 {
 	return gKernelCount;

@@ -77,7 +77,10 @@ bool hostEntry(crabU32 i, struct crabQtEntry *out)
 	if (i >= gScan->count)
 		return false;
 	const struct bootEntry &e = gScan->entries[i];
-	*out = { (crabU8)e.kind, e.ref, e.title, e.detail };
+	*out = { (crabU8)e.kind, e.ref, e.title, e.detail,
+		 (crabU8)(e.kind == EntryKind::macos && e.ref == macosPicker
+				  ? crabQtEntryPicker
+				  : 0) };
 	return true;
 }
 
@@ -93,9 +96,19 @@ const char *hostHint()
 
 bool hostLoad(crabU32 i)
 {
-	if (i >= gScan->count || gScan->entries[i].kind != EntryKind::kernel)
+	if (i >= gScan->count)
 		return false;
-	return gHooks->load(gScan->entries[i].ref);
+	const struct bootEntry &e = gScan->entries[i];
+	if (e.kind == EntryKind::kernel)
+		return gHooks->load(e.ref);
+	if (e.kind == EntryKind::macos && e.ref != macosPicker)
+		return gHooks->macos(e.ref);
+	return false;
+}
+
+const char *hostPowerOff()
+{
+	return gHooks->powerOff();
 }
 
 crabU32 hostLogRead(crabU64 *from, char *buf, crabU32 size)
@@ -153,6 +166,7 @@ void qtFrontendRun(const struct bootArgs *ba, const char *version,
 	host.notice = hostNotice;
 	host.hint = hostHint;
 	host.load = hostLoad;
+	host.powerOff = hostPowerOff;
 	host.showLog = showLog;
 	host.logRead = hostLogRead;
 

@@ -102,7 +102,7 @@ static void driveNotice(struct bootScan &out, const struct driveView *d,
 
 void bootScanRun(struct bootScan &out, bool demo,
 		 const struct driveView *drive, const char *noDriveReason,
-		 const char *noDriveDetail)
+		 const char *noDriveDetail, const struct macosView *mac)
 {
 	memset(&out, 0, sizeof(out));
 
@@ -118,9 +118,20 @@ void bootScanRun(struct bootScan &out, bool demo,
 		driveNotice(out, drive, noDriveReason, noDriveDetail);
 	}
 
-	/* The macOS entry is always last and always present. */
-	if (out.count == bootMaxEntries)
-		out.count--;
-	add(out, EntryKind::macos, "macOS",
-	    "Apple Startup Options");
+	/* The macOS entries come last; at least one is always present. */
+	u32 nMac = mac ? mac->count : 0;
+	if (nMac > 4)
+		nMac = 4;
+	if (!nMac) {
+		if (out.count == bootMaxEntries)
+			out.count--;
+		add(out, EntryKind::macos, "macOS", "Apple Startup Options",
+		    macosPicker);
+		return;
+	}
+	if (out.count + nMac > bootMaxEntries)
+		out.count = bootMaxEntries - nMac;
+	for (u32 i = 0; i < nMac; i++)
+		add(out, EntryKind::macos, mac->names[i] ? mac->names[i] : "macOS",
+		    "Internal SSD", i);
 }

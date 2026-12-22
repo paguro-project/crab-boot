@@ -86,3 +86,20 @@ void wdtPrint(const struct wdtState *before)
 		       before->ctrl[n] & wdtCtrlResetEn ? "ARMED" : "off",
 		       before->cur[n], before->bite[n]);
 }
+
+void wdtRestart(void)
+{
+	if (!isAppleCpu())
+		halt(); /* QEMU: no watchdog block there */
+	/* WD1: reset enabled, bite at 0, counter back to 0. */
+	wr32(t8103WdtBase + wdtCtrl(1), wdtCtrlResetEn);
+	wr32(t8103WdtBase + wdtBiteTime(1), 0);
+	wr32(t8103WdtBase + wdtCurTime(1), 0);
+	(void)rd32(t8103WdtBase + wdtCurTime(1));
+	/* "it can take up to ~120-125ms until the SoC is actually reset"
+	 * (apple_wdt.c). */
+	u64 start = timerMs();
+	while (timerMs() - start < 1000)
+		;
+	halt();
+}
