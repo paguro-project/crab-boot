@@ -25,6 +25,14 @@ class QPainter;
 void qPaguroSetHost(const crabQtHost *host);
 const crabQtHost *qPaguroHost();
 /*
+ * Scale of the whole UI, device pixels per QML pixel; needs the host.
+ * "crab-scale=<n>" in the boot arguments, else the build's CRAB_UI_SCALE,
+ * else auto: 2 on the 2560-pixel Retina panel (points, as macOS), else 1.
+ * Kept within [1, 4]. The front end turns it into QT_SCALE_FACTOR; the
+ * pointer, drawn by the screen, follows it too.
+ */
+qreal qPaguroUiScale();
+/*
  * Runs the event loop until the next frame is on the panel, at most
  * timeoutMs: the front end calls it before handing the CPU to a long
  * crab-boot stage, so what it just changed is seen meanwhile.

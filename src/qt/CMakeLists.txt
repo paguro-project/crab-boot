@@ -22,6 +22,7 @@ qt_add_plugin(crab-qpa STATIC
 )
 target_include_directories(crab-qpa PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} platform)
 target_compile_options(crab-qpa PRIVATE ${_crab_qt_env})
+target_compile_definitions(crab-qpa PRIVATE crabUiScale="${CRAB_UI_SCALE}")
 target_link_libraries(crab-qpa PUBLIC Qt6::Core Qt6::Gui Qt6::GuiPrivate
   Qt6::FbSupportPrivate)
 

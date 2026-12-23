@@ -8,7 +8,8 @@ Rectangle {
 
     required property QtObject backend
 
-    color: "#0b1220"
+    // color: "#0b1220"
+    color: "#000000"
 
     Column {
         anchors.centerIn: parent
@@ -24,8 +25,7 @@ Rectangle {
 
         Text {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: screen.backend.loadNotice !== "" ? screen.backend.loadNotice
-                  : qsTr("Loading %1").arg(screen.backend.loadTitle)
+            text: screen.backend.loadNotice !== "" ? screen.backend.loadNotice : qsTr("Loading %1").arg(screen.backend.loadTitle)
             color: "#ffffff"
             font.pixelSize: 22
             font.weight: Font.DemiBold
@@ -47,8 +47,7 @@ Rectangle {
             width: Math.min(screen.width - 80, 760)
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideMiddle
-            text: screen.backend.loadNotice !== "" ? screen.backend.loadNoticeDetail
-                  : screen.backend.loadDetail
+            text: screen.backend.loadNotice !== "" ? screen.backend.loadNoticeDetail : screen.backend.loadDetail
             color: "#7d8796"
             font.pixelSize: 13
         }

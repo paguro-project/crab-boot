@@ -152,6 +152,7 @@ void qtFrontendRun(const struct bootArgs *ba, const char *version,
 	host.fbStride = (crabU32)ba->video.rowBytes;
 	host.fbBpp = (crabU32)(ba->video.depth & 0xff);
 	host.version = version;
+	host.cmdline = ba->cmdline;
 	host.stepCount = count;
 	host.stepTitle = hostStepTitle;
 	host.stepPercent = hostStepPercent;

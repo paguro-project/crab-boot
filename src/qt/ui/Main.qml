@@ -10,7 +10,7 @@ Window {
 
     visibility: Window.FullScreen
     visible: true
-    color: "#0b1220"
+    color: "#000000" // "#0b1220"
     title: qsTr("Paguro")
 
     Loader {

@@ -24,6 +24,9 @@ typedef int crabS32;
 typedef unsigned int crabU32;
 typedef unsigned long long crabU64;
 
+/* Bytes of crabQtHost.cmdline read at most (cmdlineScanMax in main.cpp). */
+#define crabQtCmdlineMax 256
+
 /* One input event, as crab-boot's input ring holds it (input.h). */
 struct crabQtEvent {
 	crabU8 type; /* InputType: 1 key, 2 finger, 3 motion, 4 button,
@@ -52,6 +55,9 @@ struct crabQtHost {
 	crabU32 fbWidth, fbHeight, fbStride, fbBpp; /* bpp: 30 or 32 */
 
 	const char *version;
+	/* iBoot's boot arguments, NUL-terminated but of unknown length:
+	 * read at most crabQtCmdlineMax bytes ("crab-scale=<n>"). */
+	const char *cmdline;
 
 	/* The boot stages still to run, in order (bootStep.h); none when
 	 * the menu is opened from the verbose console. */

@@ -86,6 +86,61 @@ const crabQtHost *qPaguroHost()
     return gHost;
 }
 
+/* CRAB_UI_SCALE (CMakeLists.txt): "auto" or a factor. */
+#ifndef crabUiScale
+#define crabUiScale "auto"
+#endif
+
+namespace {
+
+constexpr qreal uiScaleMin = 1.0;
+constexpr qreal uiScaleMax = 4.0;
+
+/* A factor within [uiScaleMin, uiScaleMax], or 0 for "auto" or junk. */
+qreal parseUiScale(const QByteArray &text, const char *from)
+{
+    if (text.isEmpty() || text == "auto")
+        return 0;
+    bool ok = false;
+    const double f = text.toDouble(&ok);
+    if (!ok || f < uiScaleMin || f > uiScaleMax) {
+        qWarning("crab-ui: %s: scale \"%s\" ignored (auto, or %g to %g)", from,
+                 text.constData(), uiScaleMin, uiScaleMax);
+        return 0;
+    }
+    return f;
+}
+
+/* The value of "crab-scale=" in the boot arguments, empty if absent. */
+QByteArray cmdlineScale(const char *cmdline)
+{
+    if (!cmdline)
+        return {};
+    const QByteArray line(cmdline, qstrnlen(cmdline, crabQtCmdlineMax));
+    const QByteArray key("crab-scale=");
+    QByteArray found;
+    for (const QByteArray &word : line.split(' ')) /* the last one wins */
+        if (word.startsWith(key))
+            found = word.mid(key.size());
+    return found;
+}
+
+} // namespace
+
+qreal qPaguroUiScale()
+{
+    static qreal scale = 0;
+    if (scale)
+        return scale;
+    scale = parseUiScale(cmdlineScale(gHost ? gHost->cmdline : nullptr),
+                         "crab-scale");
+    if (!scale)
+        scale = parseUiScale(crabUiScale, "CRAB_UI_SCALE");
+    if (!scale)
+        scale = gHost && gHost->fbWidth >= 2560 ? 2 : 1;
+    return scale;
+}
+
 /* ---- pointer ------------------------------------------------------ */
 
 namespace {
@@ -170,9 +225,9 @@ bool QPaguroScreen::initialize()
                     qsizetype(mHost->fbStride), panel);
 
     QFbScreen::initializeCompositor();
-    /* Same rule as QT_SCALE_FACTOR in crabui.cpp: points on Retina. */
-    /* x1.2: the size of the macOS default arrow. */
-    mArrow = makeArrow((w >= 2560 ? 2 : 1) * 1.2, &mArrowHot);
+    /* The UI's scale (QT_SCALE_FACTOR, crabui.cpp); x1.2: the size of
+     * the macOS default arrow. */
+    mArrow = makeArrow(qPaguroUiScale() * 1.2, &mArrowHot);
     mPointerPos = mGeometry.center();
     return true;
 }

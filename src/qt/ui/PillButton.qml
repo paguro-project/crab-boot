@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 import QtQuick
 
-// Small rounded button ("Continue", "Log").
 Rectangle {
     id: button
 
     property alias text: label.text
 
-    signal clicked()
+    signal clicked
 
     implicitWidth: label.implicitWidth + 56
     implicitHeight: 32
@@ -16,6 +15,7 @@ Rectangle {
 
     Text {
         id: label
+
         anchors.centerIn: parent
         color: "#ffffff"
         font.pixelSize: 15
@@ -23,6 +23,7 @@ Rectangle {
 
     MouseArea {
         id: area
+
         anchors.fill: parent
         hoverEnabled: true
         onClicked: button.clicked()

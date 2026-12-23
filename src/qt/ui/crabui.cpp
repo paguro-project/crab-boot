@@ -167,8 +167,15 @@ void BootBackend::progress(crabU32 done, crabU32 total, const QString &detail)
         mLoadDetail = detail;
         mLoadProgress = total ? qreal(done) / total : -1;
         emit loadChanged();
+    } else if (mScanning) {
+        /* Few reports, each followed by a wait (a hub's devices): every
+         * one gets its frame, or the wait shows the previous line. */
+        mScanDetail = detail;
+        emit scanChanged();
+        present();
+        return;
     } else {
-        return; /* R in the menu: the scan's details are not shown */
+        return;
     }
     presentSoon();
 }
@@ -234,11 +241,28 @@ void BootBackend::powerOff()
 
 void BootBackend::rescan()
 {
+    if (mPhase != QLatin1String("menu") || mScanning)
+        return;
     mBootError.clear();
     mBootErrorDetail.clear();
     emit bootErrorChanged();
+
+    /* The scan blocks for seconds (a USB restart, a hub waiting for its
+     * devices): say so on the panel first, and take no input meanwhile,
+     * so a key pressed during it does not start another. */
+    mScanning = true;
+    mScanDetail.clear();
+    emit scanChanged();
+    qPaguroSetInputEnabled(false);
+    present();
+
     mHost->scan();
     refresh();
+
+    mScanning = false;
+    mScanDetail.clear();
+    emit scanChanged();
+    qPaguroSetInputEnabled(true);
 }
 
 namespace {
@@ -264,9 +288,10 @@ extern "C" crabS32 crabQtRun(const struct crabQtHost *host)
     qPaguroSetHost(host);
     qputenv("QT_QPA_PLATFORM", "paguro");
     qputenv("QSG_RENDER_LOOP", "basic");
-    /* 2560x1600 at ~227 ppi: lay out in points, as macOS does. */
-    if (host->fbWidth >= 2560)
-        qputenv("QT_SCALE_FACTOR", "2");
+    /* Auto: 2560x1600 at ~227 ppi is laid out in points, as macOS does;
+     * CRAB_UI_SCALE or "crab-scale=<n>" choose another (qpaguro.h). */
+    if (const qreal scale = qPaguroUiScale(); scale != 1)
+        qputenv("QT_SCALE_FACTOR", QByteArray::number(scale));
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
 
     static int argc = 1;

@@ -38,6 +38,10 @@ class BootBackend : public QObject
     /* The last start that failed: why, two lines ("" when none). */
     Q_PROPERTY(QString bootError READ bootError NOTIFY bootErrorChanged)
     Q_PROPERTY(QString bootErrorDetail READ bootErrorDetail NOTIFY bootErrorChanged)
+    /* R: the scan runs (it blocks), with what it is doing ("" before the
+     * first progress report). */
+    Q_PROPERTY(bool scanning READ scanning NOTIFY scanChanged)
+    Q_PROPERTY(QString scanDetail READ scanDetail NOTIFY scanChanged)
 
     /* loading */
     Q_PROPERTY(QString loadTitle READ loadTitle NOTIFY loadChanged)
@@ -66,6 +70,8 @@ public:
     QString hint() const { return mHint; }
     QString bootError() const { return mBootError; }
     QString bootErrorDetail() const { return mBootErrorDetail; }
+    bool scanning() const { return mScanning; }
+    QString scanDetail() const { return mScanDetail; }
     QString loadTitle() const { return mLoadTitle; }
     QString loadDetail() const { return mLoadDetail; }
     qreal loadProgress() const { return mLoadProgress; }
@@ -93,6 +99,7 @@ signals:
     void stepChanged();
     void entriesChanged();
     void bootErrorChanged();
+    void scanChanged();
     void loadChanged();
     void logOpenChanged();
 
@@ -114,6 +121,8 @@ private:
     bool mFailed = false;
     QVariantList mEntries;
     QString mNotice, mHint, mBootError, mBootErrorDetail;
+    bool mScanning = false;
+    QString mScanDetail;
     QString mLoadTitle, mLoadDetail, mLoadNotice, mLoadNoticeDetail;
     qreal mLoadProgress = -1;
     QElapsedTimer mLastFrame;

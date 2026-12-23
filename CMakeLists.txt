@@ -11,11 +11,11 @@ cmake_minimum_required(VERSION 3.25)
 option(CRAB_QT "Boot menu in Qt Quick / QML (experimental, docs/QT.md)" OFF)
 
 if(NOT CMAKE_TOOLCHAIN_FILE)
-    if(CRAB_QT)
-        set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/qt/toolchain-paguro.cmake)
-    else()
-        set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-aarch64-none-elf.cmake)
-    endif()
+  if(CRAB_QT)
+    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/qt/toolchain-paguro.cmake)
+  else()
+    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-aarch64-none-elf.cmake)
+  endif()
 endif()
 # The Qt toolchain then leaves crab-boot's own flags alone.
 set(CRAB_QT_BARE ${CRAB_QT})
@@ -40,13 +40,13 @@ set(CRAB_BOOT_VOLUME /Volumes/Paguro CACHE PATH
 
 find_package(Git QUIET)
 if(GIT_FOUND)
-    execute_process(COMMAND ${GIT_EXECUTABLE} describe --always --dirty
+  execute_process(COMMAND ${GIT_EXECUTABLE} describe --always --dirty
                   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
                   OUTPUT_VARIABLE CRAB_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
                   ERROR_QUIET)
 endif()
 if(NOT CRAB_VERSION)
-    set(CRAB_VERSION 0.0.0)
+  set(CRAB_VERSION 0.0.0)
 endif()
 
 option(CRAB_VERBOSE "Always show the text dump instead of the boot screen" OFF)
@@ -55,7 +55,16 @@ option(CRAB_VERBOSE "Always show the text dump instead of the boot screen" OFF)
 option(CRAB_NVRAM_WRITE "Write alt-boot-volume when macOS is chosen" ON)
 
 # Boot screen background (0xRRGGBB): the logo is blended over it at build time.
-set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
+# set(CRAB_UI_BG 0x0b1220 CACHE STRING "Boot screen background color")
+set(CRAB_UI_BG 0x000000 CACHE STRING "Boot screen background color")
+# Qt UI scale, device pixels per QML pixel: a factor from 1 to 4 (1.5 by
+# default), or "auto" (2 on the 2560x1600 panel, else 1).
+# "crab-scale=<n>" in the boot arguments overrides it at run time.
+set(CRAB_UI_SCALE 1.5 CACHE STRING "Qt UI scale: 1 to 4 (e.g. 1.5), or auto")
+if(NOT CRAB_UI_SCALE STREQUAL "auto" AND
+   NOT CRAB_UI_SCALE MATCHES "^[0-9]+(\\.[0-9]+)?$")
+  message(FATAL_ERROR "CRAB_UI_SCALE: \"${CRAB_UI_SCALE}\" is neither auto nor a number")
+endif()
 set(CRAB_LOGO ${CMAKE_CURRENT_SOURCE_DIR}/assets/paguro-logo.png CACHE FILEPATH
     "Boot screen logo (8-bit RGB/RGBA PNG)")
 
@@ -350,7 +359,7 @@ if(CRAB_QT)
     "LINKER:-T,${CRAB_LINKER_SCRIPT}"
   )
 else()
-target_link_options(crab-boot PRIVATE
+  target_link_options(crab-boot PRIVATE
   -nostdlib -pie --no-dynamic-linker "SHELL:-z text" "SHELL:-z norelro"
   --pack-dyn-relocs=none --build-id=none --gc-sections
   -T ${CRAB_LINKER_SCRIPT}
