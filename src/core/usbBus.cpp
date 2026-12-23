@@ -205,6 +205,13 @@ static struct knownHub {
 	struct usbAttach at;
 } gHubs[maxHubs];
 
+/* Slot of the device on each root port, 0 if none, so R in the menu can
+ * tell a hub or drive that was unplugged from the Mac itself. */
+constexpr u32 maxRootPorts = 32; /* the boot scan's port bitmask */
+static u8 gRootChild[maxRootPorts];
+/* Root ports counted in gUsbDiag.connected, one bit per port. */
+static u32 gRootConnected;
+
 /*
  * Reset hub port `p` and enumerate what is on it: up to two tries, each
  * a port reset (USB 2.0 11.24.2.7.1.5), 20 ms of reset recovery and the
@@ -383,18 +390,110 @@ static void usbRelease(Xhci &usb, u8 slot)
 }
 
 /*
- * R in the menu: no hot-plug events are handled, but each port of a
- * known hub is looked at again. A device that left (no connection, or a
- * connect change: unplugged and plugged back) is forgotten; whatever is
- * connected on a free port is enumerated. Returns true if anything
- * changed.
+ * Reset root port `p` and enumerate what is on it (a hub: everything
+ * below it too). USB 2.0 speed is only known after the reset: high-speed
+ * devices chirp during it (USB 2.0 7.1.7.5), and they get 10 ms of reset
+ * recovery before SET_ADDRESS (TRSTRCY, 20 ms here). Up to three
+ * attempts, as linux hub.c does for a device that fails its first
+ * descriptor reads. Returns the device's slot, 0 if it was not
+ * identified.
  */
+static u8 rootPortAttach(Xhci &usb, u32 p)
+{
+	struct usbAttach at;
+	at.rootPort = p;
+	for (u32 t = 1; t <= 3; t++) {
+		if (!usb.resetPort(p)) {
+			printf("usb: port %u: reset failed\n", p);
+			enumFailed(at, "port reset failed");
+			usbDelayMs(100);
+			continue;
+		}
+		usbDelayMs(20);
+		u32 sc = usb.portStatus(p);
+		printf("usb: port %u up, %s (try %u)\n", p,
+		       portSpeedName((sc & portSpeedMask) >> portSpeedShift), t);
+		u8 slot = 0;
+		if (usbEnumerate(usb, at, 0, &slot))
+			return slot;
+		usbDelayMs(100);
+	}
+	return 0;
+}
+
+/*
+ * R in the menu: no hot-plug events are handled, but each root port and
+ * each port of a known hub is looked at again. A device that left (no
+ * connection, or a connect change: unplugged and plugged back) is
+ * forgotten, with everything below it for a hub; whatever is connected
+ * on a free port is enumerated, so a hub plugged back into the Mac is
+ * set up again and powers its ports. Returns true if anything changed.
+ */
+static bool usbBusRestart(void);
+static bool usbControllerUp(void);
+static void usbPortsScan(Xhci &usb);
+static bool gDwc3; /* the machine's DWC3, not QEMU's plain xHCI */
+
 bool usbBusRescan(void)
 {
-	if (!gUsb)
-		return false;
+	if (!gUsb) {
+		/* A restart that failed: try the whole bring-up again. */
+		if (!gDwc3)
+			return false;
+		gUsbDiag = {};
+		gUsbTree[0] = 0;
+		if (usbControllerUp())
+			usbPortsScan(*gUsb);
+		return true;
+	}
 	Xhci &usb = *gUsb;
 	bool changed = false;
+
+	/* Root ports first: a hub that left takes its ports out of gHubs
+	 * before they are asked for a status that would only time out. */
+	for (u32 p = 1; p <= usb.maxPorts() && p < maxRootPorts; p++) {
+		u32 sc = usb.portStatus(p);
+		bool here = sc & portCcs;
+		bool replug = sc & portCsc;
+		if (replug)
+			usb.clearPortChange(p, portCsc);
+		if (gRootChild[p] && (!here || replug)) {
+			if (!changed)
+				gUsbTree[0] = 0;
+			changed = true;
+			struct usbAttach gone;
+			gone.rootPort = p;
+			treeAdd("R: %s removed", usbPath(gone));
+			u8 cs = gRootChild[p];
+			gRootChild[p] = 0;
+			usbRelease(usb, cs);
+		}
+		if (here != bool(gRootConnected & (1u << p))) {
+			gRootConnected ^= 1u << p;
+			if (here)
+				gUsbDiag.connected++;
+			else if (gUsbDiag.connected)
+				gUsbDiag.connected--;
+		}
+		if (gRootChild[p] || !here)
+			continue;
+		if (!changed)
+			gUsbTree[0] = 0;
+		changed = true;
+		printf("usb: R: port %u connected\n", p);
+		usbDelayMs(100); /* connect debounce */
+		gRootChild[p] = rootPortAttach(usb, p);
+	}
+
+	/* The machine, nothing left on its own port: only a restart sees
+	 * what is plugged in next (usbBusRestart). */
+	bool rootEmpty = true;
+	for (u32 p = 1; p < maxRootPorts; p++)
+		if (gRootChild[p])
+			rootEmpty = false;
+	if (gDwc3 && rootEmpty)
+		return usbBusRestart();
+
 	for (u32 h = 0; h < maxHubs; h++) {
 		struct knownHub &k = gHubs[h];
 		for (u8 p = 1; k.slot && p <= k.ports; p++) {
@@ -681,55 +780,58 @@ static bool usbEnumerate(Xhci &usb, const struct usbAttach &at, u32 depth,
 	return true;
 }
 
-void usbBusBringUp(const struct bootArgs *ba)
+/* The ADT, kept for a restart from R (usbBusRestart). */
+static struct adt gAdt;
+
+/* The controller up to a running xHCI: on the machine the USB-C port
+ * controller, the DWC3 and its USB2 PHY first. Sets gUsb. */
+static bool usbControllerUp(void)
 {
-	struct adt adt;
-	u64 pa = baKvaToPa(ba, ba->deviceTree);
-
-	if (!adtInit(&adt, (const void *)(uintptrT)pa, ba->deviceTreeSize))
-		return;
-
-	printf("\nusb: xHCI bring-up...\n");
-	consoleFlush(); /* port polling and transfers wait */
-	const struct adtNodeHdr *xhciNode = findXhciNode(&adt);
+	const struct adtNodeHdr *xhciNode = findXhciNode(&gAdt);
 	u64 regs = 0;
 	if (xhciNode) {
-		regs = adtRegPa(&adt, xhciNode, adtParent(&adt, xhciNode), 0);
+		regs = adtRegPa(&gAdt, xhciNode, adtParent(&gAdt, xhciNode), 0);
 		if (!regs) {
 			printf("usb: xhci node has no reg\n");
 			gUsbDiag.failed = "xHCI node has no registers";
-			return;
+			return false;
 		}
-	} else if (adtFindByCompat(&adt, "usb-drd")) {
+	} else if (adtFindByCompat(&gAdt, "usb-drd")) {
 		/* The USB-C port controller first: asleep, it gives the
 		 * port no VBUS and a bus-powered hub never connects (b16:
 		 * PORTSC pp 1, pls 5, no CCS on both ports). */
-		u32 hpms = hpmPowerUp(&adt);
+		gDwc3 = true;
+		u32 hpms = hpmPowerUp(&gAdt);
 		printf("usb: %u usb-c controller(s) in S0\n", hpms);
-		UsbHost r = usbHostBringUp(&adt, &regs);
+		UsbHost r = usbHostBringUp(&gAdt, &regs);
 		if (r != UsbHost::ok) {
 			printf("usb: dwc3 bring-up failed: %s\n",
 			       usbHostName(r));
 			gUsbDiag.failed = usbHostName(r);
-			return;
+			return false;
 		}
 		printf("usb: dwc3 in host mode, xHCI window 0x%llx\n", regs);
 	} else {
 		printf("usb: no xHCI node in the ADT\n");
 		gUsbDiag.failed = "no USB controller in the device tree";
-		return;
+		return false;
 	}
 
 	static Xhci usb;
 	if (!usb.init(regs)) {
 		printf("usb: init failed\n");
 		gUsbDiag.failed = "xHCI init failed";
-		return;
+		return false;
 	}
 	gUsb = &usb;
 	printf("usb: xHCI @ 0x%llx, %u ports, %u slots\n", regs, usb.maxPorts(),
 	       usb.slotCount());
+	return true;
+}
 
+/* Powers the root ports, waits for connections and enumerates them. */
+static void usbPortsScan(Xhci &usb)
+{
 	/*
 	 * Power every port, then wait for connections on all of them at
 	 * once: a bus-powered hub needs VBUS, its own power-up and the
@@ -764,32 +866,58 @@ void usbBusBringUp(const struct bootArgs *ba)
 			continue;
 		}
 		gUsbDiag.connected++;
-		/*
-		 * USB 2.0 speed is only known after the reset: high-speed
-		 * devices chirp during it (USB 2.0 7.1.7.5), and they get
-		 * 10 ms of reset recovery before SET_ADDRESS (TRSTRCY, 20 ms
-		 * here). Up to three attempts, as linux hub.c does for a
-		 * device that fails its first descriptor reads.
-		 */
-		struct usbAttach at;
-		at.rootPort = p;
-		for (u32 t = 1; t <= 3; t++) {
-			if (!usb.resetPort(p)) {
-				printf("usb: port %u: reset failed\n", p);
-				enumFailed(at, "port reset failed");
-				usbDelayMs(100);
-				continue;
-			}
-			usbDelayMs(20);
-			sc = usb.portStatus(p);
-			printf("usb: port %u up, %s (try %u)\n", p,
-			       portSpeedName((sc & portSpeedMask) >>
-					     portSpeedShift), t);
-			if (usbEnumerate(usb, at, 0))
-				break;
-			usbDelayMs(100);
+		u8 slot = rootPortAttach(usb, p);
+		if (p < maxRootPorts) {
+			gRootChild[p] = slot;
+			gRootConnected |= 1u << p;
 		}
 	}
+}
+
+void usbBusBringUp(const struct bootArgs *ba)
+{
+	u64 pa = baKvaToPa(ba, ba->deviceTree);
+
+	if (!adtInit(&gAdt, (const void *)(uintptrT)pa, ba->deviceTreeSize))
+		return;
+
+	printf("\nusb: xHCI bring-up...\n");
+	consoleFlush(); /* port polling and transfers wait */
+	if (usbControllerUp())
+		usbPortsScan(*gUsb);
+}
+
+/*
+ * R on the machine with nothing on the Mac's own port: the whole
+ * controller down and up again, as linux dwc3-apple.c does on every
+ * cable change. The USB-C controller resets the eUSB2 repeater on each
+ * (dis)connect; until the PHY is reset too, PORTSC never shows the next
+ * device, so a hub plugged back in stays dark. Every device is let go
+ * first, while the xHCI still runs its commands.
+ */
+static bool usbBusRestart(void)
+{
+	Xhci &usb = *gUsb;
+	printf("usb: R: restarting the controller\n");
+	for (u32 p = 1; p < maxRootPorts; p++) {
+		u8 cs = gRootChild[p];
+		gRootChild[p] = 0;
+		usbRelease(usb, cs);
+	}
+	usb.shutdown();
+	gUsb = nullptr;
+	usbHostShutdown(&gAdt);
+	usbDelayMs(20);
+
+	for (u32 h = 0; h < maxHubs; h++)
+		gHubs[h] = {};
+	gRootConnected = 0;
+	gUsbDiag = {};
+	gUsbTree[0] = 0;
+	if (!usbControllerUp())
+		return true;
+	usbPortsScan(*gUsb);
+	return true;
 }
 
 const char *usbBusReason(void)

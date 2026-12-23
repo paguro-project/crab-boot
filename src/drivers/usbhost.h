@@ -35,3 +35,12 @@ const char *usbHostName(UsbHost r);
  * window (Xhci::init runs on it).
  */
 UsbHost usbHostBringUp(const struct adt *adt, u64 *dwc3Base);
+
+/*
+ * The way back (dwc3-apple.c, cable disconnected): the DWC3 core into
+ * reset and clamped, the USB2 PHY powered off. The USB-C controller
+ * resets the eUSB2 repeater on every (dis)connect, so a device plugged
+ * in later is only seen after this and a new usbHostBringUp. The xHCI
+ * must be halted first.
+ */
+void usbHostShutdown(const struct adt *adt);

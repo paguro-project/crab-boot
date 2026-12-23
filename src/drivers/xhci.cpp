@@ -381,6 +381,13 @@ bool Xhci::resetPort(u32 port)
 	return (sc & (portCcs | portPed)) == (portCcs | portPed);
 }
 
+void Xhci::clearPortChange(u32 port, u32 bits)
+{
+	u32 off = capLen_ + opPortBase + (port - 1) * 0x10;
+	u32 sc = rd32(off);
+	wr32(off, (sc & ~(portPed | portChangeBits)) | (bits & portChangeBits));
+}
+
 bool Xhci::handleEvent()
 {
 	const struct trb *t = &eventRing[evIdx_];

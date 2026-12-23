@@ -39,6 +39,7 @@ constexpr u32 appleCioLinkTimer = 0x40;
 /* USB2 PHY register map (atc.c, USB2PHY_* defines). */
 constexpr u32 usb2Usbctl = 0x00;
 constexpr u32 usb2UsbctlRun = 2;
+constexpr u32 usb2UsbctlIsolation = 4;
 constexpr u32 usb2Ctl = 0x04;
 constexpr u32 usb2CtlReset = bit(0);
 constexpr u32 usb2CtlPortReset = bit(1);
@@ -301,4 +302,46 @@ UsbHost usbHostBringUp(const struct adt *adt, u64 *dwc3Base)
 
 	*dwc3Base = core;
 	return UsbHost::ok;
+}
+/* atcphy_usb2_power_off: PHY stopped and isolated, low power (SIDDQ),
+ * every reset asserted, clocks gated. */
+static void usb2PhyOff(u64 base)
+{
+	write32(base + usb2Usbctl, usb2UsbctlIsolation);
+	usDelay(10);
+	write32(base + usb2Ctl, read32(base + usb2Ctl) | usb2CtlSiddq);
+	usDelay(10);
+	write32(base + usb2Ctl, read32(base + usb2Ctl) | usb2CtlPortReset);
+	usDelay(10);
+	write32(base + usb2Ctl, read32(base + usb2Ctl) | usb2CtlReset);
+	usDelay(10);
+	write32(base + usb2Ctl, read32(base + usb2Ctl) & ~usb2CtlApbResetN);
+	usDelay(10);
+	write32(base + usb2MiscTune,
+		read32(base + usb2MiscTune) | usb2MiscTuneApbClkGateOff);
+	write32(base + usb2MiscTune,
+		read32(base + usb2MiscTune) | usb2MiscTuneRefClkGateOff);
+}
+
+void usbHostShutdown(const struct adt *adt)
+{
+	const struct adtNodeHdr *dwc = adtFindByName(adt, "usb-drd0");
+	const struct adtNodeHdr *phy = adtFindByName(adt, "atc-phy0");
+	if (!dwc || !phy)
+		return;
+	u64 usb2 = adtRegPa(adt, phy, adtParent(adt, phy), phyRegUsb2);
+	u64 pipe = adtRegPa(adt, dwc, adtParent(adt, dwc), drdRegPipehandler);
+	if (!usb2 || !pipe)
+		return;
+
+	/* _atcphy_dwc3_reset_assert: reset first, then the clamp. The
+	 * PIPE interface never left the dummy backend (USB2 only). */
+	u32 aon = read32(pipe + phAonGen);
+	aon &= ~phDwc3ResetN;
+	write32(pipe + phAonGen, aon);
+	aon |= phDwc3ForceClampEn;
+	write32(pipe + phAonGen, aon);
+
+	usb2PhyOff(usb2);
+	printf("usb: dwc3 in reset, usb2 phy off\n");
 }

@@ -15,8 +15,10 @@ struct bootArgs;
 class Xhci;
 
 void usbBusBringUp(const struct bootArgs *ba);
-/* R in the menu: looks at every port of the known hubs again (no
- * hot-plug events). True if anything changed. */
+/* R in the menu: looks at the root ports and every port of the known
+ * hubs again (no hot-plug events); on the machine, with nothing left on
+ * its own port, restarts the whole controller so the next device is
+ * seen. True if anything changed. */
 bool usbBusRescan(void);
 /* Stops the controller: nothing may DMA once a kernel owns the RAM. */
 void usbBusShutdown(void);

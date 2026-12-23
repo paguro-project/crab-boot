@@ -103,6 +103,8 @@ public:
 	bool setPortPower(u32 port);
 	/* Drives PORTSC.PR and waits for the reset to finish. */
 	bool resetPort(u32 port);
+	/* Clears the PORTSC change bits in `bits` (RW1C), e.g. portCsc. */
+	void clearPortChange(u32 port, u32 bits);
 
 	/* Enables a slot for the device on root port `port` and addresses
 	 * it. Returns the slot id, 0 on failure. */
